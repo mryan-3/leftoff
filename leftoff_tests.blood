@@ -49,3 +49,13 @@ test "scan finds repos and junk but stays out of node_modules" {
         assert f.unreadable.len() == 0
     }
 }
+
+test "the reminder uses short names and caps the list" {
+    assert reminder([Repo { path: "/h/clean" }]) is .None
+    let repos: Vec<Repo> = []
+    for i in 0..7 { repos.push(Repo { path: "/h/work/p$i", changed: 1 }) }
+    let r = reminder(repos) ?? ("", "")
+    assert r.0 == "7 projects have unfinished work"
+    assert r.1.starts_with("p0: 1 changed file\np1: ")
+    assert r.1.ends_with("\nand 2 more")
+}

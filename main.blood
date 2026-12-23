@@ -12,32 +12,103 @@ pub struct Args {
     days: u64,
     @cli.Command(short: "n", help: "Send a desktop notification if anything is unfinished")
     notify: bool,
+    @cli.Command(help: "Stay in a shell after showing the results (the reminder window uses this)")
+    hold: bool,
     @cli.Command(positional: true, help: "Folders to scan (default: your home folder)")
     folders: Vec<str>,
 }
 
-/// The one-line desktop reminder, or `.None` when all is done.
-pub fn reminder(st: Style, repos: Vec<Repo>) -> Option<str> {
-    let names: Vec<str> = []
+/// The reminder's title and text, or `.None` when all is done.
+pub fn reminder(repos: Vec<Repo>) -> Option<(str, str)> {
+    let lines: Vec<str> = []
     let open: u64 = 0
     for r in repos {
         if r.problem is .None && r.unfinished() {
             open += 1
-            if open <= 5 { names.push("${short(st, r.path)}: ${reasons(r)}") }
+            if open <= 5 { lines.push("${plain(std.path.file_name(r.path) ?? r.path.clone())}: ${reasons(r)}") }
         }
     }
     if open == 0 { return .None }
-    if open > 5 { names.push("and ${open - 5} more") }
-    .Some(std.text.join(names, "\n"))
+    if open > 5 { lines.push("and ${open - 5} more") }
+    let title = if open == 1 { "1 project has unfinished work" } else { "$open projects have unfinished work" }
+    .Some((title, std.text.join(lines, "\n")))
 }
 
-priv fn notify(body: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
-    let c = std.sys.command("notify-send")
+/// Runs a helper program. `.None` means it is missing, failed or ran out of time.
+priv fn attempt(program: str, args: Vec<str>, timeout_ns: u64) -> Option<str> needs { std.sys.Process } {
+    let c = std.sys.command(program)
+    c.args = args.clone()
+    c.timeout_ns = timeout_ns
+    try { .Some(std.sys.Process.run(c)?.stdout) } catch {
+        std.sys.IoError { .. } => .None,
+        std.sys.Nonzero { .. } => .None,
+    }
+}
+
+/// Plays a short sound with the first player that works.
+priv fn chime() -> bool needs { std.sys.Process } {
+    let file = "/usr/share/sounds/freedesktop/stereo/complete.oga"
+    for player in ["paplay", "pw-play"] {
+        if attempt(player, [file.clone()], TIMEOUT_NS) is .Some(_) { return true }
+    }
+    attempt("canberra-gtk-play", ["-i", "complete"], TIMEOUT_NS) is .Some(_)
+}
+
+/// Opens a terminal with the full list. `systemd-run` gives the window its own unit, so leaving it
+/// open can't hold up tomorrow's reminder.
+priv fn open_terminal() -> bool needs { std.sys.Process } {
+    let me = std.sys.Process.self_path() ?? "leftoff"
+    let terminals = [
+        ("x-terminal-emulator", "-e"), ("gnome-terminal", "--"), ("ptyxis", "--"), ("konsole", "-e"),
+        ("xfce4-terminal", "-x"), ("kitty", "--"), ("alacritty", "-e"), ("xterm", "-e"),
+    ]
+    for t in terminals {
+        let args: Vec<str> = ["--user", "--collect", "--quiet", "--", t.0.clone(), t.1.clone(), me.clone(), "--hold"]
+        if attempt("systemd-run", args, TIMEOUT_NS) is .Some(_) { return true }
+    }
+    false
+}
+
+/// Shows the reminder and waits up to 12 hours for a click.
+priv fn notify(title: str, body: str) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    if !chime() { std.sys.Stdio.eprintln("leftoff: no sound player worked (tried paplay, pw-play and canberra-gtk-play)") }
     // Notification bodies read `<` and `&` as markup.
     let safe = body.replace("&", "&amp;").replace("<", "&lt;")
-    c.args = ["--app-name=leftoff", "--", "You left work unfinished", safe]
-    c.timeout_ns = TIMEOUT_NS
-    let _ = std.sys.Process.run(c)?
+    // Critical notifications stay on screen until they're dismissed.
+    let base: Vec<str> = ["--app-name=leftoff", "--icon=dialog-warning", "--urgency=critical"]
+    let args = base.clone()
+    for a in ["--action=default=Open", "--action=open=Show the list", "--", title.clone(), safe.clone()] { args.push(a.clone()) }
+    let began = std.sys.Clock.now()
+    if attempt("notify-send", args, 43_200_000_000_000) is .Some(clicked) {
+        if clicked.trim().len() > 0 && !open_terminal() {
+            std.sys.Stdio.eprintln("leftoff: couldn't open a terminal window")
+            return 2
+        }
+        return 0
+    }
+    // Nobody clicked before the time ran out.
+    if std.sys.Clock.now() - began > TIMEOUT_NS { return 0 }
+    // notify-send before 0.8 has no clickable actions.
+    let simple = base.clone()
+    for a in ["--", title.clone(), safe.clone()] { simple.push(a.clone()) }
+    if attempt("notify-send", simple, TIMEOUT_NS) is .Some(_) { return 0 }
+    std.sys.Stdio.eprintln("leftoff: notify-send couldn't show the notification")
+    2
+}
+
+/// Hands the terminal to the user's shell.
+priv fn hold() needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let shell = std.bytes.Bytes.new()
+    shell.push_str(std.sys.Env.var("SHELL") ?? "/bin/sh")
+    let options = std.sys.SpawnOptions {
+        stdin: .Inherit
+        stdout: .Inherit
+        stderr: .Inherit
+        own_group: false
+        reset_sigpipe: true
+    }
+    // The shell's exit status is only that of its last command, so it's ignored.
+    let _ = std.sys.run_raw_inherit(std.sys.RawCommand.new([shell]), options)?
 }
 
 priv fn show_junk(st: Style, found: Found) -> str needs { std.sys.Process } fails { std.sys.IoError } {
@@ -51,7 +122,7 @@ priv fn show_junk(st: Style, found: Found) -> str needs { std.sys.Process } fail
     junk(st, rows, found.junk.len() - rows.len())
 }
 
-priv fn run(a: Args, color: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero } {
+priv fn run(a: Args, color: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let home = std.sys.Env.var("HOME") ?? ""
     let roots: Vec<str> = []
     for f in a.folders {
@@ -73,12 +144,13 @@ priv fn run(a: Args, color: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
         let repos = inspect(found.repos)?
         repos.sort_by { x, y => y.last_at.cmp(x.last_at) }
         if a.notify {
-            if reminder(st, repos) is .Some(body) { notify(body)? }
+            if reminder(repos) is .Some(r) { return notify(r.0, r.1) }
         } else { std.sys.Stdio.write_out(work(st, repos))? }
     }
     if found.unreadable.len() > 0 {
         std.sys.Stdio.eprintln("leftoff: skipped ${count(found.unreadable.len(), "folder")} it couldn't open, such as ${short(st, found.unreadable[0])}")
     }
+    if a.hold { hold()? }
     0
 }
 
@@ -93,10 +165,6 @@ pub fn main() -> u8 {
             std.sys.IoError { kind, path } => {
                 if kind is .BrokenPipe { return 0 }
                 std.sys.Stdio.eprintln("leftoff: $path: $kind")
-                2
-            },
-            std.sys.Nonzero { .. } => {
-                std.sys.Stdio.eprintln("leftoff: notify-send couldn't show the notification")
                 2
             },
             u => cli.report(u),
