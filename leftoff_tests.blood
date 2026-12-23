@@ -59,3 +59,18 @@ test "the reminder uses short names and caps the list" {
     assert r.1.starts_with("p0: 1 changed file\np1: ")
     assert r.1.ends_with("\nand 2 more")
 }
+
+test "the siren is a well-formed WAV" {
+    let b = siren_wav(1)
+    assert b.len() == 44 + 44_100
+}
+
+test "the alarm fits any terminal" {
+    let sizes: Vec<(u64, u64)> = [(200, 50), (80, 24), (20, 5), (1, 1)]
+    for size in sizes {
+        let f = frame("1 project has unfinished work", "shop: 1 new file", size.0, size.1, true)
+        assert f.split("\r\n").len() == size.1
+    }
+    assert frame("t", "b", 200, 50, true).contains("\x1b[107m")
+    assert frame("t", "b", 80, 24, true).contains("Press Enter to stop")
+}

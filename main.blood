@@ -12,7 +12,11 @@ pub struct Args {
     days: u64,
     @cli.Command(short: "n", help: "Send a desktop notification if anything is unfinished")
     notify: bool,
-    @cli.Command(help: "Stay in a shell after showing the results (the reminder window uses this)")
+    @cli.Command(short: "s", help: "Sound a full-screen alarm if anything is unfinished")
+    scream: bool,
+    @cli.Command(hidden: true, help: "Sound the alarm in this terminal (--scream uses this)")
+    alarm: bool,
+    @cli.Command(hidden: true, help: "Stay in a shell after showing the results (the reminder window uses this)")
     hold: bool,
     @cli.Command(positional: true, help: "Folders to scan (default: your home folder)")
     folders: Vec<str>,
@@ -56,17 +60,30 @@ priv fn chime() -> bool needs { std.sys.Process } {
 
 /// Opens a terminal with the full list. `systemd-run` gives the window its own unit, so leaving it
 /// open can't hold up tomorrow's reminder.
-priv fn open_terminal() -> bool needs { std.sys.Process } {
+priv fn open_terminal(what: str) -> bool needs { std.sys.Process } {
     let me = std.sys.Process.self_path() ?? "leftoff"
-    let terminals = [
-        ("x-terminal-emulator", "-e"), ("gnome-terminal", "--"), ("ptyxis", "--"), ("konsole", "-e"),
-        ("xfce4-terminal", "-x"), ("kitty", "--"), ("alacritty", "-e"), ("xterm", "-e"),
+    let small: Vec<str> = ["x-terminal-emulator -e", "gnome-terminal --", "ptyxis --", "konsole -e", "xfce4-terminal -x", "kitty --", "alacritty -e", "xterm -e"]
+    let full: Vec<str> = [
+        "gnome-terminal --full-screen --", "ptyxis --fullscreen --", "konsole --fullscreen -e",
+        "xfce4-terminal --fullscreen -x", "kitty --start-as=fullscreen --",
+        "alacritty -o window.startup_mode=\"Fullscreen\" -e", "xterm -fullscreen -e", "x-terminal-emulator -e",
     ]
-    for t in terminals {
-        let args: Vec<str> = ["--user", "--collect", "--quiet", "--", t.0.clone(), t.1.clone(), me.clone(), "--hold"]
+    for t in if what == "--alarm" { full } else { small } {
+        let args: Vec<str> = ["--user", "--collect", "--quiet", "--"]
+        for word in t.split(" ") { args.push(word.clone()) }
+        args.push(me.clone())
+        args.push(what.clone())
         if attempt("systemd-run", args, TIMEOUT_NS) is .Some(_) { return true }
     }
     false
+}
+
+/// Opens the alarm window, or falls back to the pop-up if there's no terminal to open.
+priv fn scream(title: str, body: str) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    if !open_terminal("--alarm") { return notify(title, body) }
+    // A quiet pop-up too, in case the window opens behind others.
+    let _ = attempt("notify-send", ["--app-name=leftoff", "--icon=dialog-warning", "--", title.clone(), "Press Enter in the red window to stop the alarm."], TIMEOUT_NS)
+    0
 }
 
 /// Shows the reminder and waits up to 12 hours for a click.
@@ -80,7 +97,7 @@ priv fn notify(title: str, body: str) -> u8 needs { std.sys.Process, std.sys.Std
     for a in ["--action=default=Open", "--action=open=Show the list", "--", title.clone(), safe.clone()] { args.push(a.clone()) }
     let began = std.sys.Clock.now()
     if attempt("notify-send", args, 43_200_000_000_000) is .Some(clicked) {
-        if clicked.trim().len() > 0 && !open_terminal() {
+        if clicked.trim().len() > 0 && !open_terminal("--hold") {
             std.sys.Stdio.eprintln("leftoff: couldn't open a terminal window")
             return 2
         }
@@ -122,7 +139,7 @@ priv fn show_junk(st: Style, found: Found) -> str needs { std.sys.Process } fail
     junk(st, rows, found.junk.len() - rows.len())
 }
 
-priv fn run(a: Args, color: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+priv fn run(a: Args, color: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Tty, std.sys.Poll } fails { std.sys.IoError } {
     let home = std.sys.Env.var("HOME") ?? ""
     let roots: Vec<str> = []
     for f in a.folders {
@@ -143,14 +160,16 @@ priv fn run(a: Args, color: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     else {
         let repos = inspect(found.repos)?
         repos.sort_by { x, y => y.last_at.cmp(x.last_at) }
-        if a.notify {
-            if reminder(repos) is .Some(r) { return notify(r.0, r.1) }
-        } else { std.sys.Stdio.write_out(work(st, repos))? }
+        if a.scream || a.notify {
+            if reminder(repos) is .Some(r) { return if a.scream { scream(r.0, r.1) } else { notify(r.0, r.1) } }
+        } else {
+            if a.alarm && reminder(repos) is .Some(r) { alarm(r.0, r.1, st.home)? }
+            std.sys.Stdio.write_out(work(st, repos))? }
     }
     if found.unreadable.len() > 0 {
         std.sys.Stdio.eprintln("leftoff: skipped ${count(found.unreadable.len(), "folder")} it couldn't open, such as ${short(st, found.unreadable[0])}")
     }
-    if a.hold { hold()? }
+    if a.hold || a.alarm { hold()? }
     0
 }
 

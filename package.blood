@@ -3,6 +3,6 @@ Package {
     name: "leftoff"
     version: "0.1.0"
     entry: "leftoff.main"
-    caps: [.Fs, .Process, .Env, .Stdio, .Clock]
-    test_caps: [.Fs, .Process, .Env, .Stdio, .Clock]
+    caps: [.Fs, .Process, .Env, .Stdio, .Clock, .Tty]
+    test_caps: [.Fs, .Process, .Env, .Stdio, .Clock, .Tty]
 }
