@@ -8,7 +8,7 @@ See what you left unfinished across all your git repos. Written in [Blood](https
 
 You need Linux, `git`, and an Intel or AMD computer from about 2013 or later (or 64-bit ARM).
 
-1. Install Clang 16 or newer. On Ubuntu 24.04 or Debian 12 and later:
+1. Install Clang 16 or newer. On Ubuntu 24.04, Debian 13 or later:
 
    ```sh
    sudo apt install git curl clang
