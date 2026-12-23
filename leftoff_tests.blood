@@ -1,0 +1,51 @@
+namespace leftoff
+
+test "reads git status" {
+    let r = Repo { path: "/x" }
+    read_status(mut r, "# branch.oid abc\n# branch.head main\n# stash 2\n1 .M N... a\n2 R. N... b\nu UU c\n? d\n? e\n")
+    assert r.branch == "main"
+    assert r.stashes == 2 && r.changed == 2 && r.conflicts == 1 && r.untracked == 2
+    assert r.unfinished()
+    assert reasons(r) == "1 conflict, 2 changed files, 2 new files, 2 stash entries"
+}
+
+test "a clean pushed repo is finished" {
+    assert !Repo { path: "/x" }.unfinished()
+    assert Repo { path: "/x", unpushed: 1 }.unfinished()
+    assert !Repo { path: "/x", unpushed: 1, has_remote: false }.unfinished()
+}
+
+test "a repo git refused is never called clean" {
+    let st = Style { color: false, now: 0, home: "/h" }
+    let text = work(st, [Repo { path: "/h/x", problem: .Some("dubious ownership") }])
+    assert text.contains("Couldn't check") && text.contains("~/x  dubious ownership")
+    assert !text.contains("Nothing unfinished")
+}
+
+test "commit subjects can't send terminal codes" {
+    let c = read_commits("100\tfix \x1b[31mred\n")
+    assert c.len() == 1 && c[0].at == 100
+    assert c[0].subject == "fix  [31mred"
+}
+
+test "ages and sizes" {
+    assert ago(100, 90) == "just now"
+    assert ago(7300, 100) == "2h ago"
+    assert ago(864_000, 1) == "9d ago"
+    assert size(1536) == "1.5 MB"
+    assert size(1_572_864) == "1.5 GB"
+}
+
+test "scan finds repos and junk but stays out of node_modules" {
+    provide { std.sys.MemFs } {
+        for d in ["/h/app/.git", "/h/app/node_modules/dep/.git", "/h/.dots/.git", "/h/.cache/deep/.git", "/h/py/venv", "/h/docs/target"] {
+            std.sys.Fs.make_dir_all(d)?
+        }
+        std.sys.write_text("/h/app/package.json", "{}")?
+        std.sys.write_text("/h/py/venv/pyvenv.cfg", "")?
+        let f = scan(["/h"])
+        assert f.repos == ["/h/.dots", "/h/app"]
+        assert f.junk.len() == 2
+        assert f.unreadable.len() == 0
+    }
+}

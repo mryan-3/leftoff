@@ -1,0 +1,8 @@
+/// `leftoff`: shows unfinished git work, recent commits and rebuildable folders. Read-only.
+Package {
+    name: "leftoff"
+    version: "0.1.0"
+    entry: "leftoff.main"
+    caps: [.Fs, .Process, .Env, .Stdio, .Clock]
+    test_caps: [.Fs, .Process, .Env, .Stdio, .Clock]
+}

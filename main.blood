@@ -1,0 +1,105 @@
+/// `leftoff [--log | --junk] [--days N] [--notify] [FOLDER...]`
+namespace leftoff
+
+/// See what you left unfinished across all your git repos. Never changes them.
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "l", help: "Show your own recent commits, for standups")
+    log: bool,
+    @cli.Command(short: "j", help: "Show rebuildable folders (node_modules, target...) by size")
+    junk: bool,
+    @cli.Command(short: "d", help: "How many days --log looks back", default: "1")
+    days: u64,
+    @cli.Command(short: "n", help: "Send a desktop notification if anything is unfinished")
+    notify: bool,
+    @cli.Command(positional: true, help: "Folders to scan (default: your home folder)")
+    folders: Vec<str>,
+}
+
+/// The one-line desktop reminder, or `.None` when all is done.
+pub fn reminder(st: Style, repos: Vec<Repo>) -> Option<str> {
+    let names: Vec<str> = []
+    let open: u64 = 0
+    for r in repos {
+        if r.problem is .None && r.unfinished() {
+            open += 1
+            if open <= 5 { names.push("${short(st, r.path)}: ${reasons(r)}") }
+        }
+    }
+    if open == 0 { return .None }
+    if open > 5 { names.push("and ${open - 5} more") }
+    .Some(std.text.join(names, "\n"))
+}
+
+priv fn notify(body: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let c = std.sys.command("notify-send")
+    // Notification bodies read `<` and `&` as markup.
+    let safe = body.replace("&", "&amp;").replace("<", "&lt;")
+    c.args = ["--app-name=leftoff", "--", "You left work unfinished", safe]
+    c.timeout_ns = TIMEOUT_NS
+    let _ = std.sys.Process.run(c)?
+}
+
+priv fn show_junk(st: Style, found: Found) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let paths = [j.path.clone() for j in found.junk]
+    let kib = sizes(paths)?
+    let rows: Vec<Sized> = []
+    for i in 0..found.junk.len() {
+        if kib[i] is .Some(k) { rows.push(Sized { junk: found.junk[i].clone(), kib: k }) }
+    }
+    rows.sort_by { a, b => b.kib.cmp(a.kib) }
+    junk(st, rows, found.junk.len() - rows.len())
+}
+
+priv fn run(a: Args, color: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let roots: Vec<str> = []
+    for f in a.folders {
+        let _ = std.sys.Fs.list(f)?
+        roots.push(std.path.resolve(f)?)
+    }
+    if roots.len() == 0 {
+        if home.len() == 0 {
+            std.sys.Stdio.eprintln("leftoff: HOME isn't set, so name a folder to scan")
+            return 2
+        }
+        roots.push(home.clone())
+    }
+    let st = Style { color, now: std.sys.Clock.wall().ns / 1_000_000_000, home }
+    let found = scan(roots)
+    if a.junk { std.sys.Stdio.write_out(show_junk(st, found)?)? }
+    else if a.log { std.sys.Stdio.write_out(log(st, history(found.repos, a.days)?, a.days))? }
+    else {
+        let repos = inspect(found.repos)?
+        repos.sort_by { x, y => y.last_at.cmp(x.last_at) }
+        if a.notify {
+            if reminder(st, repos) is .Some(body) { notify(body)? }
+        } else { std.sys.Stdio.write_out(work(st, repos))? }
+    }
+    if found.unreadable.len() > 0 {
+        std.sys.Stdio.eprintln("leftoff: skipped ${count(found.unreadable.len(), "folder")} it couldn't open, such as ${short(st, found.unreadable[0])}")
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        std.sys.Process.ignore_sigpipe()
+        try {
+            let a = cli.parse_versioned<Args>("leftoff", "0.1.0", std.os.args())?
+            let color = std.sys.Stdio.is_tty(1) && (std.sys.Env.var("NO_COLOR") ?? "") == ""
+            run(a, color)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                if kind is .BrokenPipe { return 0 }
+                std.sys.Stdio.eprintln("leftoff: $path: $kind")
+                2
+            },
+            std.sys.Nonzero { .. } => {
+                std.sys.Stdio.eprintln("leftoff: notify-send couldn't show the notification")
+                2
+            },
+            u => cli.report(u),
+        }
+    }
+}

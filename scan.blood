@@ -1,0 +1,100 @@
+/// Finds git repositories and rebuildable folders under a set of roots.
+namespace leftoff
+
+/// How many folders deep a scan goes below each root.
+const MAX_DEPTH: u64 = 6
+
+/// A folder a build tool or package manager can recreate.
+pub struct Junk {
+    pub path: str
+    /// The command that brings it back.
+    pub restore: str
+    /// When its project was last edited, in seconds since 1970.
+    pub touched: i64
+}
+
+/// Everything one scan found.
+pub struct Found {
+    pub repos: Vec<str>
+    pub junk: Vec<Junk>
+    /// Folders that couldn't be listed.
+    pub unreadable: Vec<str>
+}
+
+priv struct Todo {
+    path: str
+    depth: u64
+}
+
+priv fn has(entries: Vec<std.sys.DirEntry>, name: str) -> bool {
+    for e in entries {
+        if e.name == name { return true }
+    }
+    false
+}
+
+/// How to restore folder `name`, judged by the files beside it, or `.None` if it isn't junk.
+pub fn restore_hint(name: str, beside: Vec<std.sys.DirEntry>) -> Option<str> {
+    if name == "node_modules" && has(beside, "package.json") { return .Some("npm/pnpm/yarn install") }
+    if name == ".next" && has(beside, "package.json") { return .Some("next build") }
+    if name == "target" && has(beside, "Cargo.toml") { return .Some("cargo build") }
+    if name == "target" && has(beside, "pom.xml") { return .Some("mvn package") }
+    if name == ".gradle" && (has(beside, "build.gradle") || has(beside, "build.gradle.kts")) {
+        return .Some("gradle build")
+    }
+    .None
+}
+
+/// The newest edit among the plain files in `dir`, in seconds since 1970 (0 when there are none).
+priv fn last_edit(dir: str, entries: Vec<std.sys.DirEntry>) -> i64 needs { std.sys.Fs } {
+    let newest: i64 = 0
+    for e in entries {
+        if e.kind is .File {
+            let at = try { std.sys.Fs.lstat(std.path.join(dir, e.name))?.modified.ns / 1_000_000_000 } catch {
+                std.sys.IoError { .. } => 0,
+            }
+            if at > newest { newest = at }
+        }
+    }
+    newest
+}
+
+/// Whether `path` is there; one we may not look at counts as absent.
+priv fn present(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// Walks each root without following symlinks or entering rebuildable folders.
+pub fn scan(roots: Vec<str>) -> Found needs { std.sys.Fs } {
+    let found = Found { repos: [], junk: [], unreadable: [] }
+    let todo: Vec<Todo> = []
+    for r in roots { todo.push(Todo { path: r.clone(), depth: 0 }) }
+    while (try todo.pop()).ok() is .Some(at) {
+        let entries = try { std.sys.Fs.list(at.path)? } catch {
+            std.sys.IoError { .. } => {
+                found.unreadable.push(at.path.clone())
+                continue
+            },
+        }
+        if has(entries, ".git") { found.repos.push(at.path.clone()) }
+        for e in entries {
+            if !(e.kind is .Dir) || e.name == ".git" { continue }
+            let path = std.path.join(at.path, e.name)
+            if restore_hint(e.name, entries) is .Some(restore) {
+                found.junk.push(Junk { path, restore, touched: last_edit(at.path, entries) })
+                continue
+            }
+            if (e.name == ".venv" || e.name == "venv") && present(std.path.join(path, "pyvenv.cfg")) {
+                found.junk.push(Junk { path, restore: "recreate the venv", touched: last_edit(at.path, entries) })
+                continue
+            }
+            if e.name.starts_with(".") {
+                // Hidden folders hold caches, so only check whether one is itself a repo (~/.dotfiles).
+                if present(std.path.join(path, ".git")) { found.repos.push(path) }
+                continue
+            }
+            if e.name == "node_modules" || at.depth >= MAX_DEPTH { continue }
+            todo.push(Todo { path, depth: at.depth + 1 })
+        }
+    }
+    found.repos.sort()
+    found
+}

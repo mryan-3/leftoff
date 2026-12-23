@@ -1,0 +1,127 @@
+/// Turns results into terminal text.
+namespace leftoff
+
+/// How to draw: colour, today's time, and the home folder shown as `~`.
+pub struct Style {
+    pub color: bool
+    pub now: i64
+    pub home: str
+}
+
+priv fn paint(st: Style, code: str, s: str) -> str {
+    if st.color { "\x1b[${code}m$s\x1b[0m" } else { s.clone() }
+}
+
+/// `path` with the home folder shortened to `~`.
+pub fn short(st: Style, path: str) -> str {
+    let home = "${st.home}/"
+    if st.home.len() > 1 && path.starts_with(home) { return plain("~/${path[home.len()..]}") }
+    plain(path)
+}
+
+/// `3 files`, `1 file`.
+pub fn count(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }
+
+/// How long ago `then` was, in one unit.
+pub fn ago(now: i64, then: i64) -> str {
+    if then <= 0 { return "never" }
+    let secs: u64 = if now > then { (now - then).to_u64() } else { 0 }
+    if secs < 60 { return "just now" }
+    if secs < 3600 { return "${secs / 60}m ago" }
+    if secs < 86_400 { return "${secs / 3600}h ago" }
+    "${secs / 86_400}d ago"
+}
+
+/// `kib` as MB or GB with one decimal.
+pub fn size(kib: u64) -> str {
+    let gib: u64 = 1_048_576
+    if kib >= gib { return "${kib / gib}.${kib % gib * 10 / gib} GB" }
+    "${kib / 1024}.${kib % 1024 * 10 / 1024} MB"
+}
+
+/// The unfinished things in one repo, most urgent first.
+pub fn reasons(r: Repo) -> str {
+    let parts: Vec<str> = []
+    if r.conflicts > 0 { parts.push(count(r.conflicts, "conflict")) }
+    if r.changed > 0 { parts.push("${count(r.changed, "changed file")}") }
+    if r.untracked > 0 { parts.push("${count(r.untracked, "new file")}") }
+    if r.has_remote && r.unpushed > 0 { parts.push("${count(r.unpushed, "commit")} not pushed") }
+    if r.stashes > 0 { parts.push("${count(r.stashes, "stash entry")}".replace("entrys", "entries")) }
+    std.text.join(parts, ", ")
+}
+
+/// The default screen.
+pub fn work(st: Style, repos: Vec<Repo>) -> str {
+    let out = ""
+    let open: u64 = 0
+    for r in repos {
+        if !(r.problem is .None) || !r.unfinished() { continue }
+        open += 1
+        out.push("${paint(st, "1", short(st, r.path))}  ${paint(st, "36", r.branch)}\n")
+        out.push("  ${paint(st, "33", reasons(r))}\n")
+        if r.last_at > 0 { out.push("  ${paint(st, "2", "last commit ${ago(st.now, r.last_at)}: ${r.last_subject}")}\n") }
+    }
+    if open > 0 { out.push("\n") }
+    let local: u64 = 0
+    for r in repos {
+        if r.problem is .None && !r.has_remote && r.unpushed > 0 {
+            if local == 0 { out.push("${paint(st, "1", "Only on this laptop (no remote)")}\n") }
+            local += 1
+            out.push("  ${short(st, r.path)}  ${count(r.unpushed, "commit")}\n")
+        }
+    }
+    if local > 0 { out.push("\n") }
+    let broken: u64 = 0
+    for r in repos {
+        if r.problem is .Some(why) {
+            if broken == 0 { out.push("${paint(st, "31", "Couldn't check")}\n") }
+            broken += 1
+            out.push("  ${short(st, r.path)}  $why\n")
+        }
+    }
+    if broken > 0 { out.push("\n") }
+    let checked = count(repos.len(), "repo")
+    if repos.len() == 0 { out.push("No git repos found here.\n") }
+    else if open == 0 && broken == 0 { out.push("Nothing unfinished in $checked.\n") }
+    else { out.push("$open unfinished of $checked.\n") }
+    out
+}
+
+/// The `--log` screen.
+pub fn log(st: Style, days: Vec<Day>, span: u64) -> str {
+    let out = ""
+    let total: u64 = 0
+    for d in days {
+        out.push("${paint(st, "1", short(st, d.path))}\n")
+        if d.problem is .Some(why) { out.push("  ${paint(st, "31", "couldn't check: $why")}\n") }
+        for c in d.commits {
+            total += 1
+            out.push("  - ${c.subject}  ${paint(st, "2", ago(st.now, c.at))}\n")
+        }
+    }
+    if total > 0 { out.push("\n") }
+    out.push("${count(total, "commit")} by you in the last ${count(span, "day")}.\n")
+    out
+}
+
+/// A rebuildable folder and its size in KiB.
+pub struct Sized {
+    pub junk: Junk
+    pub kib: u64
+}
+
+/// The `--junk` screen, biggest first.
+pub fn junk(st: Style, rows: Vec<Sized>, unknown: u64) -> str {
+    let out = ""
+    let total: u64 = 0
+    for r in rows {
+        total += r.kib
+        std.text.push_pad_start(mut out, size(r.kib), 10, std.text.Char(' '))
+        out.push("  ${short(st, r.junk.path)}\n")
+        out.push("            ${paint(st, "2", "project edited ${ago(st.now, r.junk.touched)}, restore with: ${r.junk.restore}")}\n")
+    }
+    if rows.len() > 0 { out.push("\n") }
+    out.push("${size(total)} in ${count(rows.len(), "rebuildable folder")}. Nothing was deleted.\n")
+    if unknown > 0 { out.push("Couldn't measure ${count(unknown, "more folder")}.\n") }
+    out
+}
