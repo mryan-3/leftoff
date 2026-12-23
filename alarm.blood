@@ -1,4 +1,4 @@
-/// The full-screen alarm: a pulsing red screen in giant letters, and a siren until Enter.
+/// The full-screen alarm: a pulsing screen in giant letters, and a siren until Enter.
 namespace leftoff
 
 /// Audio samples per second, and how many seconds the siren lasts.
@@ -8,6 +8,19 @@ const SIREN_SECS: u64 = 20
 /// How long each shade shows. One full pulse a second stays well under the three flashes a second
 /// that can trigger seizures.
 const PULSE_NS: u64 = 500_000_000
+
+/// The light and dark shade of each alarm colour, as terminal RGB.
+pub fn shades(color: str) -> Option<(str, str)> {
+    match color {
+        "purple" => .Some(("130;40;220", "55;10;100")),
+        "blue" => .Some(("0;90;230", "0;30;100")),
+        "pink" => .Some(("225;20;130", "100;0;55")),
+        "green" => .Some(("0;130;60", "0;55;25")),
+        "orange" => .Some(("205;85;0", "100;40;0")),
+        "red" => .Some(("215;0;0", "90;0;0")),
+        _ => .None,
+    }
+}
 
 /// The five rows of `letter`, five cells each.
 priv fn glyph(letter: str) -> [str; 5] {
@@ -57,9 +70,9 @@ priv fn clip(text: str, cols: u64) -> str {
     out
 }
 
-/// One frame that fills a `cols` by `rows` terminal. `bright` picks the lighter red.
-pub fn frame(title: str, body: str, cols: u64, rows: u64, bright: bool) -> str {
-    let ground = if bright { "\x1b[48;2;215;0;0m" } else { "\x1b[48;2;90;0;0m" }
+/// One frame that fills a `cols` by `rows` terminal with `shade` behind the words.
+pub fn frame(title: str, body: str, cols: u64, rows: u64, shade: str) -> str {
+    let ground = "\x1b[48;2;${shade}m"
     let text: Vec<str> = ["", title.clone()]
     for l in body.lines() { text.push(l.clone()) }
     text.push("")
@@ -160,7 +173,7 @@ priv fn start_siren(path: str) -> Option<std.sys.IoChild> needs { std.sys.Proces
 }
 
 /// Pulses the screen until Enter.
-priv fn pulse(title: str, body: str) needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll } fails { std.sys.IoError } {
+priv fn pulse(title: str, body: str, tint: (str, str)) needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
     let events: Vec<std.sys.PollEvent> = []
@@ -170,7 +183,7 @@ priv fn pulse(title: str, body: str) needs { std.sys.Stdio, std.sys.Tty, std.sys
         let stdin: std.os.Fd = std.os.from_raw(0)
         defer { let _ = std.os.into_raw(move stdin) }
         let size = std.sys.Tty.winsize(stdin)?
-        std.sys.Stdio.write_out(frame(title, body, size.cols.to_u64(), size.rows.to_u64(), bright))?
+        std.sys.Stdio.write_out(frame(title, body, size.cols.to_u64(), size.rows.to_u64(), if bright { tint.0 } else { tint.1 }))?
         bright = !bright
         let _ = std.sys.Poll.wait(mut poller, mut events, .Some(PULSE_NS))?
     }
@@ -180,14 +193,14 @@ priv fn pulse(title: str, body: str) needs { std.sys.Stdio, std.sys.Tty, std.sys
 }
 
 /// Sounds the alarm in this terminal and returns once it is stopped.
-pub fn alarm(title: str, body: str, home: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Poll } fails { std.sys.IoError } {
+pub fn alarm(title: str, body: str, home: str, tint: (str, str)) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Poll } fails { std.sys.IoError } {
     let dir = std.path.join(home, ".cache/leftoff")
     std.sys.Fs.make_dir_all(dir)?
     let wav = std.path.join(dir, "siren.wav")
     std.sys.Fs.write_atomic(wav, siren_wav(SIREN_SECS))?
     let siren = start_siren(wav)
     let failed: Option<std.sys.IoError> = try {
-        pulse(title, body)?
+        pulse(title, body, tint)?
         .None
     } catch {
         std.sys.IoError { kind, path } => .Some(std.sys.io(kind, path)),

@@ -68,9 +68,9 @@ test "the siren is a well-formed WAV" {
 test "the alarm fits any terminal" {
     let sizes: Vec<(u64, u64)> = [(200, 50), (80, 24), (20, 5), (1, 1)]
     for size in sizes {
-        let f = frame("1 project has unfinished work", "shop: 1 new file", size.0, size.1, true)
+        let f = frame("1 project has unfinished work", "shop: 1 new file", size.0, size.1, "1;2;3")
         assert f.split("\r\n").len() == size.1
     }
-    assert frame("t", "b", 200, 50, true).contains("\x1b[107m")
-    assert frame("t", "b", 80, 24, true).contains("Press Enter to stop")
+    assert frame("t", "b", 200, 50, "1;2;3").contains("\x1b[107m")
+    assert frame("t", "b", 80, 24, "1;2;3").contains("Press Enter to stop")
 }

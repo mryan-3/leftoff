@@ -14,6 +14,8 @@ pub struct Args {
     notify: bool,
     @cli.Command(short: "s", help: "Sound a full-screen alarm if anything is unfinished")
     scream: bool,
+    @cli.Command(short: "c", help: "Alarm colour: purple, blue, pink, green, orange or red", default: "purple")
+    color: str,
     @cli.Command(hidden: true, help: "Sound the alarm in this terminal (--scream uses this)")
     alarm: bool,
     @cli.Command(hidden: true, help: "Stay in a shell after showing the results (the reminder window uses this)")
@@ -60,7 +62,7 @@ priv fn chime() -> bool needs { std.sys.Process } {
 
 /// Opens a terminal with the full list. `systemd-run` gives the window its own unit, so leaving it
 /// open can't hold up tomorrow's reminder.
-priv fn open_terminal(what: str) -> bool needs { std.sys.Process } {
+priv fn open_terminal(what: str, color: str) -> bool needs { std.sys.Process } {
     let me = std.sys.Process.self_path() ?? "leftoff"
     let small: Vec<str> = ["x-terminal-emulator -e", "gnome-terminal --", "ptyxis --", "konsole -e", "xfce4-terminal -x", "kitty --", "alacritty -e", "xterm -e"]
     let full: Vec<str> = [
@@ -73,16 +75,17 @@ priv fn open_terminal(what: str) -> bool needs { std.sys.Process } {
         for word in t.split(" ") { args.push(word.clone()) }
         args.push(me.clone())
         args.push(what.clone())
+        args.push("--color=$color")
         if attempt("systemd-run", args, TIMEOUT_NS) is .Some(_) { return true }
     }
     false
 }
 
 /// Opens the alarm window, or falls back to the pop-up if there's no terminal to open.
-priv fn scream(title: str, body: str) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } {
-    if !open_terminal("--alarm") { return notify(title, body) }
+priv fn scream(title: str, body: str, color: str) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    if !open_terminal("--alarm", color) { return notify(title, body) }
     // A quiet pop-up too, in case the window opens behind others.
-    let _ = attempt("notify-send", ["--app-name=leftoff", "--icon=dialog-warning", "--", title.clone(), "Press Enter in the red window to stop the alarm."], TIMEOUT_NS)
+    let _ = attempt("notify-send", ["--app-name=leftoff", "--icon=dialog-warning", "--", title.clone(), "Press Enter in the alarm window to stop the alarm."], TIMEOUT_NS)
     0
 }
 
@@ -97,7 +100,7 @@ priv fn notify(title: str, body: str) -> u8 needs { std.sys.Process, std.sys.Std
     for a in ["--action=default=Open", "--action=open=Show the list", "--", title.clone(), safe.clone()] { args.push(a.clone()) }
     let began = std.sys.Clock.now()
     if attempt("notify-send", args, 43_200_000_000_000) is .Some(clicked) {
-        if clicked.trim().len() > 0 && !open_terminal("--hold") {
+        if clicked.trim().len() > 0 && !open_terminal("--hold", "purple") {
             std.sys.Stdio.eprintln("leftoff: couldn't open a terminal window")
             return 2
         }
@@ -141,6 +144,10 @@ priv fn show_junk(st: Style, found: Found) -> str needs { std.sys.Process } fail
 
 priv fn run(a: Args, color: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Tty, std.sys.Poll } fails { std.sys.IoError } {
     let home = std.sys.Env.var("HOME") ?? ""
+    let .Some(tint) = shades(a.color) else {
+        std.sys.Stdio.eprintln("leftoff: no colour called ${plain(a.color)}: pick purple, blue, pink, green, orange or red")
+        return 2
+    }
     let roots: Vec<str> = []
     for f in a.folders {
         let _ = std.sys.Fs.list(f)?
@@ -161,9 +168,9 @@ priv fn run(a: Args, color: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
         let repos = inspect(found.repos)?
         repos.sort_by { x, y => y.last_at.cmp(x.last_at) }
         if a.scream || a.notify {
-            if reminder(repos) is .Some(r) { return if a.scream { scream(r.0, r.1) } else { notify(r.0, r.1) } }
+            if reminder(repos) is .Some(r) { return if a.scream { scream(r.0, r.1, a.color) } else { notify(r.0, r.1) } }
         } else {
-            if a.alarm && reminder(repos) is .Some(r) { alarm(r.0, r.1, st.home)? }
+            if a.alarm && reminder(repos) is .Some(r) { alarm(r.0, r.1, st.home, tint)? }
             std.sys.Stdio.write_out(work(st, repos))? }
     }
     if found.unreadable.len() > 0 {

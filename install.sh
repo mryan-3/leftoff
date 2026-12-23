@@ -3,23 +3,24 @@
 # add `--gentle` for a pop-up instead of the full-screen alarm.
 set -eu
 cd "$(dirname "$0")"
+usage() { echo "usage: ./install.sh [--remind HH:MM [--gentle | --color purple|blue|pink|green|orange|red]]" >&2; exit 2; }
 at=""
-how=--scream
-case "${1-}" in
-  "") ;;
-  --remind)
-    at=${2-}
-    case "$at" in
-      [01][0-9]:[0-5][0-9]|2[0-3]:[0-5][0-9]) ;;
-      *) echo "usage: ./install.sh [--remind HH:MM [--gentle]]" >&2; exit 2 ;;
-    esac
-    case "${3-}" in
-      "") ;;
-      --gentle) how=--notify ;;
-      *) echo "usage: ./install.sh [--remind HH:MM [--gentle]]" >&2; exit 2 ;;
-    esac ;;
-  *) echo "usage: ./install.sh [--remind HH:MM [--gentle]]" >&2; exit 2 ;;
-esac
+how="--scream"
+if [ $# -gt 0 ]; then
+  [ "$1" = --remind ] && [ $# -ge 2 ] || usage
+  at=$2
+  case "$at" in
+    [01][0-9]:[0-5][0-9]|2[0-3]:[0-5][0-9]) ;;
+    *) usage ;;
+  esac
+  shift 2
+  case "$*" in
+    "") ;;
+    --gentle) how="--notify" ;;
+    "--color purple"|"--color blue"|"--color pink"|"--color green"|"--color orange"|"--color red") how="--scream $*" ;;
+    *) usage ;;
+  esac
+fi
 
 if [ ! -x leftoff ]; then
   command -v blood >/dev/null || { echo "Building leftoff needs Blood: https://github.com/anomalyco/blood#get-started" >&2; exit 1; }
