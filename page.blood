@@ -138,20 +138,37 @@ function loop(t){
   if(busy)requestAnimationFrame(loop);else running=false;
 }
 // The clatter: short bursts of filtered noise, louder when more flaps land together.
-let audio,noise,sound=false,lastClack=0;
+let audio,noise,sound=true,lastClack=0;
+try{sound=localStorage.leftoffSound!=='off'}catch{}
 function clack(n){
-  if(!sound||audio.state!=='running'||audio.currentTime-lastClack<.018)return;lastClack=audio.currentTime;
+  if(!sound||audio?.state!=='running'||audio.currentTime-lastClack<.018)return;lastClack=audio.currentTime;
   const s=audio.createBufferSource(),f=audio.createBiquadFilter(),g=audio.createGain(),at=audio.currentTime;
   s.buffer=noise;s.playbackRate.value=.8+Math.random()*.5;f.type='bandpass';f.frequency.value=1500+Math.random()*1700;f.Q.value=1.1;
   g.gain.setValueAtTime(Math.min(.05+n*.006,.3),at);g.gain.exponentialRampToValueAtTime(.001,at+.035);
   s.connect(f).connect(g).connect(audio.destination);s.start(at,Math.random()*.4,.04);
 }
-$('#sound').onclick=async e=>{
-  sound=!sound;
-  if(sound&&!audio){audio=new AudioContext();noise=audio.createBuffer(1,audio.sampleRate/2,audio.sampleRate);const d=noise.getChannelData(0);for(let i=0;i<d.length;i++)d[i]=Math.random()*2-1}
-  if(sound)await audio.resume();
-  e.target.textContent=sound?'Sound on':'Sound off';e.target.setAttribute('aria-pressed',sound);
-  if(sound){for(const r of rows)for(const c of r.strip.cells)c.now=' ';fill()}
+function label(){
+  const b=$('#sound'),live=audio.state==='running';
+  b.textContent=!sound?'Sound off':live?'Sound on':'Click anywhere for sound';b.setAttribute('aria-pressed',sound&&live);
+}
+function replay(){for(const r of rows)for(const c of r.strip.cells)c.now=' ';fill()}
+function listen(){
+  audio=new AudioContext();noise=audio.createBuffer(1,audio.sampleRate/2,audio.sampleRate);
+  const d=noise.getChannelData(0);for(let i=0;i<d.length;i++)d[i]=Math.random()*2-1;
+  audio.onstatechange=label;label();
+  // Browsers keep a page silent until it is clicked. That click also replays the board, unless it was meant for a control.
+  const first=async e=>{
+    if(e.type==='keydown'&&['Tab','Shift','Control','Alt','Meta','Escape'].includes(e.key))return;
+    removeEventListener('click',first,true);removeEventListener('keydown',first,true);
+    if(audio.state==='running'||!sound)return;
+    const own=e.target.closest?.('#sound');if(own)e.stopPropagation();
+    await audio.resume();if(own||!e.target.closest?.('button,a,input,summary,.pass'))replay();
+  };
+  addEventListener('click',first,true);addEventListener('keydown',first,true);
+}
+$('#sound').onclick=async()=>{
+  sound=!sound;try{localStorage.leftoffSound=sound?'on':'off'}catch{}
+  if(sound)await audio.resume();label();if(sound)replay();
 };
 
 const board=$('#rows'),rows=[],clock=new Strip($('#clock'));strips.push(clock);
@@ -210,9 +227,13 @@ let typing;$('input').oninput=()=>{clearTimeout(typing);typing=setTimeout(fill,2
 let shown='';function time(force){const d=new Date(),t=String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0');if(force||t!==shown){shown=t;clock.set([...t].map(c=>[c,'y']),0)}}
 setInterval(time,1000);
 $('time').textContent=new Date(DATA.now*1000).toLocaleString([],{weekday:'long',hour:'2-digit',minute:'2-digit'});
+listen();
 let width=0;new ResizeObserver(()=>{if(board.clientWidth!==width){width=board.clientWidth;layout()}}).observe(board);
 document.fonts.load('600 20px Flap').finally(()=>{tiles=new Map();strips.forEach(s=>s.dirty=true);wake()});
 "##
+
+/// The yellow sign as the tab's icon.
+const ICON: str = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 72 72'%3E%3Crect width='72' height='72' rx='12' fill='%23ffcb05'/%3E%3Cpath d='M18 54 52 20M25 19h28v28' fill='none' stroke='%2317150c' stroke-width='10'/%3E%3C/svg%3E"
 
 /// One flight on the board, as the page's script reads it.
 @derive(std.Json)
@@ -298,10 +319,10 @@ pub fn page(st: Style, repos: Vec<Repo>) -> str {
         if listed(r) && !r.has_remote { local += 1 }
     }
     let title = if open == 0 { "Everything has departed" } else if open == 1 { "1 project hasn't departed" } else { "$open projects haven't departed" }
-    let out = "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><title>$title</title><style>@font-face{font-family:Flap;font-weight:600;src:url(data:font/woff2;base64,$FONT) format('woff2')}"
+    let out = "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><title>$title</title><link rel=icon href=\"$ICON\"><style>@font-face{font-family:Flap;font-weight:600;src:url(data:font/woff2;base64,$FONT) format('woff2')}"
     out.push(STYLE)
     out.push("</style><main><header><svg class=sign viewBox=\"0 0 72 72\" aria-hidden=true><path d=\"M20 52 50 22M27 21h24v24\" fill=none stroke=\"#17150c\" stroke-width=8 /></svg><div><h1>$title</h1><p>Checked ${count(repos.len(), "repo")}, <time></time></p></div><canvas id=clock aria-hidden=true></canvas></header>")
-    out.push("<div class=bar><button class=pick data-pick=all aria-pressed=true>All</button><button class=pick data-pick=push aria-pressed=false>Not pushed $push</button><button class=pick data-pick=edit aria-pressed=false>Not committed $edit</button><button class=pick data-pick=local aria-pressed=false>Only on this laptop $local</button><input type=search placeholder=\"Find a project\" aria-label=\"Find a project\"><button class=pick id=sound aria-pressed=false>Sound off</button></div>")
+    out.push("<div class=bar><button class=pick data-pick=all aria-pressed=true>All</button><button class=pick data-pick=push aria-pressed=false>Not pushed $push</button><button class=pick data-pick=edit aria-pressed=false>Not committed $edit</button><button class=pick data-pick=local aria-pressed=false>Only on this laptop $local</button><input type=search placeholder=\"Find a project\" aria-label=\"Find a project\"><button class=pick id=sound aria-pressed=false></button></div>")
     out.push("<div id=board><div class=cols aria-hidden=true></div><div id=rows></div></div><p id=none role=status></p>")
     out.push("<details class=key><summary>What the statuses mean</summary><dl><dt>Boarding</dt><dd>Uncommitted files, last commit under a week ago</dd><dt>Last call</dt><dd>Uncommitted files, last commit under 30 days ago</dd><dt>Delayed</dt><dd>Uncommitted files, last commit under a year ago</dd><dt>Lost luggage</dt><dd>Uncommitted files, last commit over a year ago</dd><dt>Not pushed</dt><dd>Commits your remote doesn't have</dd><dt>Never left</dt><dd>Nothing has been committed yet</dd><dt>No backup</dt><dd>All committed, but there's no remote, so it's only on this laptop</dd><dt>Stashed</dt><dd>Work put aside with git stash</dd><dt>Conflict</dt><dd>A merge needs sorting out</dd><dt>Can't check</dt><dd>Git couldn't read this one</dd></dl></details></main><script>const DATA=")
     // `<` is escaped so that no name can close the script.
