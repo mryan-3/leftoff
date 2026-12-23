@@ -62,4 +62,6 @@ The page is an airport split-flap board: each project is a flight, and clicking 
 
 It looks 6 folders deep, doesn't follow symlinks, and skips the inside of hidden folders. "Not pushed" goes by your last fetch. Git worktrees of one repo each list its shared stashes and unpushed commits.
 
-The page embeds [Barlow Condensed](https://github.com/jpt/barlow), under the SIL Open Font License (`FONT-LICENSE.txt`).
+## License
+
+[MIT](LICENSE). The embedded font, [Barlow Condensed](https://github.com/jpt/barlow), is under the SIL Open Font License (`FONT-LICENSE.txt`).
