@@ -5,6 +5,15 @@ namespace leftoff
 const WIDTH: u64 = 8
 const TIMEOUT_NS: u64 = 20_000_000_000
 
+/// How many file names a repo keeps for display.
+const MAX_FILES: u64 = 30
+
+/// One file that isn't committed.
+pub struct File {
+    pub kind: str
+    pub path: str
+}
+
 /// What one repository still needs from you.
 pub struct Repo {
     pub path: str
@@ -13,6 +22,8 @@ pub struct Repo {
     pub untracked: u64 = 0
     pub conflicts: u64 = 0
     pub stashes: u64 = 0
+    /// The first [[MAX_FILES]] uncommitted files.
+    pub files: Vec<File> = []
     /// Commits that no remote has.
     pub unpushed: u64 = 0
     pub has_remote: bool = true
@@ -47,7 +58,7 @@ pub struct Day {
 priv fn git(repo: str, args: Vec<str>) -> std.sys.Command {
     let c = std.sys.command("env")
     let above = std.path.parent(repo) ?? "/"
-    c.args = ["-u", "GIT_DIR", "-u", "GIT_WORK_TREE", "-u", "GIT_INDEX_FILE", "GIT_CEILING_DIRECTORIES=$above", "git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", repo.clone()]
+    c.args = ["-u", "GIT_DIR", "-u", "GIT_WORK_TREE", "-u", "GIT_INDEX_FILE", "GIT_CEILING_DIRECTORIES=$above", "git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.quotePath=false", "-C", repo.clone()]
     for a in args { c.args.push(a.clone()) }
     c.timeout_ns = TIMEOUT_NS
     c
@@ -65,14 +76,25 @@ pub fn plain(s: str) -> str {
     out
 }
 
+/// The path in a status line: what follows its first `fields` space-separated fields.
+priv fn note(mut r: Repo, kind: str, line: str, fields: u64) {
+    if r.files.len() >= MAX_FILES { return }
+    let at: u64 = 0
+    for _ in 0..fields { at = (line.find_from(" ", at) ?? line.len() - 1) + 1 }
+    // A rename puts the old path after a tab.
+    let end = line.find_from("\t", at) ?? line.len()
+    r.files.push(File { kind: kind.clone(), path: plain(line[at..end]) })
+}
+
 /// Reads `git status --porcelain=v2 --branch --show-stash` into `r`.
 pub fn read_status(mut r: Repo, text: str) {
     for line in text.lines() {
         if line.starts_with("# branch.head ") { r.branch = plain(line[14..]) }
         else if line.starts_with("# stash ") { r.stashes = std.num.parse_u64(line[8..].trim()) ?? 0 }
-        else if line.starts_with("1 ") || line.starts_with("2 ") { r.changed += 1 }
-        else if line.starts_with("u ") { r.conflicts += 1 }
-        else if line.starts_with("? ") { r.untracked += 1 }
+        else if line.starts_with("1 ") { r.changed += 1; note(mut r, "changed", line, 8) }
+        else if line.starts_with("2 ") { r.changed += 1; note(mut r, "renamed", line, 9) }
+        else if line.starts_with("u ") { r.conflicts += 1; note(mut r, "conflict", line, 10) }
+        else if line.starts_with("? ") { r.untracked += 1; note(mut r, "new", line, 1) }
     }
 }
 
@@ -94,35 +116,37 @@ priv fn first_line(s: str) -> str {
     "git gave no reason"
 }
 
-/// Checks every repo, four git commands each.
+/// Checks every repo, five git commands each.
 pub fn inspect(paths: Vec<str>) -> Vec<Repo> needs { std.sys.Process } fails { std.sys.IoError } {
     let cmds: Vec<std.sys.Command> = []
     for p in paths {
         cmds.push(git(p, ["status", "--porcelain=v2", "--branch", "--show-stash"]))
         cmds.push(git(p, ["remote"]))
         cmds.push(git(p, ["log", "-1", "--format=%ct%x09%s"]))
-        cmds.push(git(p, ["rev-list", "--count", "HEAD", "--branches", "--not", "--remotes"]))
+        cmds.push(git(p, ["rev-list", "--count", "--branches", "--not", "--remotes"]))
+        // Work on no branch. A tag counts as published, so a tool checked out at a release is clean.
+        cmds.push(git(p, ["rev-list", "--count", "HEAD", "--not", "--branches", "--remotes", "--tags"]))
     }
     let outs = std.sys.run_batch(cmds, WIDTH)?
     let repos: Vec<Repo> = []
     for i in 0..paths.len() {
         let r = Repo { path: paths[i].clone() }
-        let status = i * 4
+        let status = i * 5
         if outs[status].timed_out { r.problem = .Some("git took too long") }
         else if !ok(outs[status]) { r.problem = .Some(first_line(outs[status].stderr)) }
         else {
             read_status(mut r, outs[status].stdout)
             r.has_remote = outs[status + 1].stdout.trim().len() > 0
-            // A repo with no commits yet has no HEAD, so the last two commands may fail there.
+            // A repo with no commits yet has no HEAD, so the commands that read it may fail there.
             let fresh = outs[status].stdout.contains("# branch.oid (initial)")
-            if !fresh && !(ok(outs[status + 2]) && ok(outs[status + 3])) {
+            if !fresh && !(ok(outs[status + 2]) && ok(outs[status + 3]) && ok(outs[status + 4])) {
                 r.problem = .Some(first_line(outs[status + 3].stderr))
             }
             for c in read_commits(outs[status + 2].stdout) {
                 r.last_at = c.at
                 r.last_subject = c.subject.clone()
             }
-            r.unpushed = std.num.parse_u64(outs[status + 3].stdout.trim()) ?? 0
+            r.unpushed = (std.num.parse_u64(outs[status + 3].stdout.trim()) ?? 0) + (std.num.parse_u64(outs[status + 4].stdout.trim()) ?? 0)
         }
         repos.push(move r)
     }

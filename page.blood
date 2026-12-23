@@ -1,0 +1,163 @@
+/// The browser page: every project that needs attention, grouped by how recent it is.
+namespace leftoff
+
+const STYLE: str = r#"
+:root{color-scheme:light dark;--bg:#f6f4fa;--card:#fff;--ink:#1e1729;--soft:#6a6078;--line:#e2dcec;--accent:#7327c9;--on:#fff;
+--push:#6a20bf;--pushbg:#efe4fc;--chg:#8a4b00;--chgbg:#fdeccf;--new:#0b6353;--newbg:#d8f3ec;--bad:#b01a2e;--badbg:#fde1e4;--mut:#544a63;--mutbg:#ebe6f2}
+@media(prefers-color-scheme:dark){:root{--bg:#14101c;--card:#1e1829;--ink:#efeaf7;--soft:#a598b8;--line:#322943;--accent:#b583f5;--on:#1a0d2b;
+--push:#d5b5ff;--pushbg:#3a2160;--chg:#ffce85;--chgbg:#46310f;--new:#8be5cf;--newbg:#123f36;--bad:#ffb0b9;--badbg:#541a25;--mut:#cbc0da;--mutbg:#342b44}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Ubuntu,Cantarell,"Noto Sans",system-ui,sans-serif}
+main{max-width:900px;margin:0 auto;padding:48px 20px 80px}
+h1{font-size:clamp(28px,5vw,42px);line-height:1.12;letter-spacing:-.02em;margin:0;text-wrap:balance}
+.when{color:var(--soft);margin:8px 0 28px}
+.bar{position:sticky;top:0;z-index:1;background:var(--bg);display:flex;flex-wrap:wrap;gap:8px;padding:12px 0}
+button,input,.act{font:inherit;font-size:15px;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:8px;padding:7px 13px}
+button,.act{cursor:pointer;text-decoration:none}
+button:hover,.act:hover{border-color:var(--accent)}
+button[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:var(--on)}
+input{flex:1 1 170px;min-width:0}
+:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+h2{font-size:18px;margin:32px 0 10px}
+h2 span{color:var(--soft);font-weight:400}
+.group{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+details+details{border-top:1px solid var(--line)}
+summary{list-style:none;cursor:pointer;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 20px;align-items:center;padding:14px 18px}
+summary::-webkit-details-marker{display:none}
+summary:hover,details[open]>summary{background:color-mix(in srgb,var(--accent) 7%,transparent)}
+summary:focus-visible{outline-offset:-3px}
+.name{font-weight:700;font-size:17px;overflow-wrap:anywhere}
+.dir,.last{color:var(--soft);font-size:14px;overflow-wrap:anywhere}
+.tags{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px}
+.tag{font-size:14px;padding:2px 9px;border-radius:6px;white-space:nowrap;background:var(--mutbg);color:var(--mut)}
+.push{background:var(--pushbg);color:var(--push)}.chg{background:var(--chgbg);color:var(--chg)}
+.new{background:var(--newbg);color:var(--new)}.bad{background:var(--badbg);color:var(--bad)}
+.more{padding:4px 18px 18px}
+.more ul{list-style:none;margin:10px 0 14px;padding:0;font:14px/1.7 "Ubuntu Mono","Noto Sans Mono",ui-monospace,monospace}
+.more li{overflow-wrap:anywhere}
+.more li b{display:inline-block;width:76px;font-weight:400;color:var(--soft)}
+.acts{display:flex;flex-wrap:wrap;gap:8px}
+.none{color:var(--soft);padding:32px 0}
+[hidden]{display:none!important}
+@media(max-width:620px){summary{grid-template-columns:1fr}.tags{justify-content:flex-start}}
+"#
+
+const SCRIPT: str = r#"
+const rows=[...document.querySelectorAll('details')],find=document.querySelector('input'),picks=[...document.querySelectorAll('[data-pick]')];
+let pick='all';
+function show(){
+  const q=find.value.trim().toLowerCase();let n=0;
+  for(const r of rows){const on=(pick==='all'||r.dataset.kinds.split(' ').includes(pick))&&r.dataset.find.toLowerCase().includes(q);r.hidden=!on;n+=on}
+  for(const s of document.querySelectorAll('section')){const c=s.querySelectorAll('details:not([hidden])').length;s.hidden=!c;s.querySelector('h2 span').textContent=c}
+  document.querySelector('.none').hidden=n>0;
+}
+picks.forEach(b=>b.onclick=()=>{pick=b.dataset.pick;picks.forEach(x=>x.setAttribute('aria-pressed',x===b));show()});
+find.oninput=show;
+document.querySelectorAll('[data-copy]').forEach(b=>b.onclick=async()=>{
+  const was=b.textContent;
+  try{await navigator.clipboard.writeText(b.dataset.copy);b.textContent='Copied'}catch{b.textContent="Couldn't copy"}
+  setTimeout(()=>b.textContent=was,1500)});
+const t=document.querySelector('time');t.textContent=new Date(t.dateTime*1000).toLocaleString([],{weekday:'long',hour:'2-digit',minute:'2-digit'});
+"#
+
+/// `s` made safe for HTML text and attributes.
+pub fn esc(s: str) -> str {
+    plain(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+/// `path` as the path part of a URL.
+pub fn url_path(path: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(path) {
+        let safe = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == '-' || b == '_' || b == '.'
+        if safe { std.text.push_char(mut out, std.text.Char(b.to_u32())) }
+        else {
+            out.push("%")
+            out.push(std.text.fmt_hex_u64(b.to_u64(), 2))
+        }
+    }
+    out
+}
+
+/// `path` quoted for a shell.
+priv fn shell_quote(path: str) -> str { "'${path.replace("'", "'\\''")}'" }
+
+/// Whether the page lists `r`.
+pub fn listed(r: Repo) -> bool {
+    !(r.problem is .None) || r.unfinished() || (!r.has_remote && r.unpushed > 0)
+}
+
+/// Which heading `r` goes under, from 0 (newest).
+pub fn group_of(r: Repo, now: i64) -> u64 {
+    if !(r.problem is .None) { return 5 }
+    if r.last_at <= 0 { return 4 }
+    let days = (now - r.last_at) / 86_400
+    if days < 7 { 0 } else if days < 30 { 1 } else if days < 365 { 2 } else { 3 }
+}
+
+priv fn tag(mut out: str, kind: str, text: str) { out.push("<span class=\"tag $kind\">$text</span>") }
+
+priv fn row(st: Style, r: Repo) -> str {
+    let name = std.path.file_name(r.path) ?? r.path.clone()
+    let dir = short(st, std.path.parent(r.path) ?? "/")
+    let tags = ""
+    let kinds = ""
+    if !(r.problem is .None) { tag(mut tags, "bad", "couldn't check") }
+    if r.conflicts > 0 { tag(mut tags, "bad", count(r.conflicts, "conflict")) }
+    if r.has_remote && r.unpushed > 0 { tag(mut tags, "push", "${count(r.unpushed, "commit")} not pushed") }
+    if r.changed > 0 { tag(mut tags, "chg", "${r.changed} changed") }
+    if r.untracked > 0 { tag(mut tags, "new", "${r.untracked} new") }
+    if r.stashes > 0 { tag(mut tags, "", "${r.stashes} stashed") }
+    if !r.has_remote { tag(mut tags, "", "only on this laptop") }
+    if r.has_remote && r.unpushed > 0 { kinds.push("push ") }
+    if r.changed + r.untracked + r.conflicts > 0 { kinds.push("edit ") }
+    if !r.has_remote { kinds.push("local ") }
+    let last = if r.problem is .Some(why) { esc(why) }
+        else if r.last_at > 0 { "${ago(st.now, r.last_at)}: ${esc(r.last_subject)}" }
+        else { "Nothing committed yet" }
+    let out = "<details data-kinds=\"${kinds.trim()}\" data-find=\"${esc(r.path)} ${esc(r.branch)}\"><summary><div><div class=name>${esc(name)}</div><div class=dir>${esc(dir)}</div></div><div class=tags>$tags</div><div class=last>$last</div></summary><div class=more>"
+    if r.branch.len() > 0 { out.push("<div class=dir>On branch ${esc(r.branch)}</div>") }
+    out.push("<ul>")
+    for f in r.files { out.push("<li><b>${f.kind}</b>${esc(f.path)}</li>") }
+    let all = r.changed + r.untracked + r.conflicts
+    if all > r.files.len() { out.push("<li>and ${all - r.files.len()} more</li>") }
+    out.push("</ul><div class=acts><a class=act href=\"vscode://file${url_path(r.path)}\">Open in VS Code</a>")
+    out.push("<button data-copy=\"cd ${esc(shell_quote(r.path))}\">Copy cd command</button></div></div></details>\n")
+    out
+}
+
+/// The whole page.
+pub fn page(st: Style, repos: Vec<Repo>) -> str {
+    let open: u64 = 0
+    let push: u64 = 0
+    let edit: u64 = 0
+    let local: u64 = 0
+    for r in repos {
+        if !(r.problem is .None) { continue }
+        if r.unfinished() { open += 1 }
+        if r.has_remote && r.unpushed > 0 { push += 1 }
+        if r.changed + r.untracked + r.conflicts > 0 { edit += 1 }
+        if listed(r) && !r.has_remote { local += 1 }
+    }
+    let title = if open == 0 { "Nothing left unfinished" } else if open == 1 { "1 project has unfinished work" } else { "$open projects have unfinished work" }
+    let out = "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><title>leftoff</title><style>"
+    out.push(STYLE)
+    out.push("</style><main><h1>$title</h1><p class=when>Checked ${count(repos.len(), "repo")}, <time datetime=\"${st.now}\"></time></p>")
+    out.push("<div class=bar><button data-pick=all aria-pressed=true>All</button><button data-pick=push aria-pressed=false>Not pushed $push</button><button data-pick=edit aria-pressed=false>Not committed $edit</button><button data-pick=local aria-pressed=false>Only on this laptop $local</button><input type=search placeholder=\"Find a project\" aria-label=\"Find a project\"></div>")
+    let names: Vec<str> = ["Last 7 days", "Last 30 days", "Last 12 months", "Over a year ago", "Never committed", "Couldn't check"]
+    for g in 0..names.len() {
+        let body = ""
+        let n: u64 = 0
+        for r in repos {
+            if listed(r) && group_of(r, st.now) == g {
+                n += 1
+                body.push(row(st, r))
+            }
+        }
+        if n > 0 { out.push("<section><h2>${names[g]} <span>$n</span></h2><div class=group>$body</div></section>") }
+    }
+    out.push("<p class=none hidden>No projects match.</p></main><script>")
+    out.push(SCRIPT)
+    out.push("</script></html>\n")
+    out
+}

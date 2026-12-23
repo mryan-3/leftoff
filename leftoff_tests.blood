@@ -74,3 +74,26 @@ test "the alarm fits any terminal" {
     assert frame("t", "b", 200, 50, "1;2;3").contains("\x1b[107m")
     assert frame("t", "b", 80, 24, "1;2;3").contains("Press Enter to stop")
 }
+
+test "keeps the names of uncommitted files" {
+    let r = Repo { path: "/x" }
+    read_status(mut r, "1 .M N... 100644 100644 100644 a1 a1 src/my file.ts\n2 R. N... 100644 100644 100644 a1 a1 R100 new.ts\told.ts\nu UU N... 1 1 1 1 a b c both.ts\n? notes.md\n")
+    let got = [f.kind.clone() for f in r.files]
+    assert got == ["changed", "renamed", "conflict", "new"]
+    assert r.files[0].path == "src/my file.ts" && r.files[1].path == "new.ts"
+    assert r.files[2].path == "both.ts" && r.files[3].path == "notes.md"
+}
+
+test "the page escapes names from repos" {
+    let st = Style { color: false, now: 1000, home: "/h" }
+    let bad = Repo { path: "/h/<img src=x>", changed: 1, last_at: 900, last_subject: "<script>alert(1)</script>", files: [File { kind: "changed", path: "\"><b>" }] }
+    let html = page(st, [bad])
+    assert !html.contains("<img") && !html.contains("<script>alert") && !html.contains("\"><b>")
+    assert html.contains("&lt;script&gt;") && html.contains("vscode://file/h/%3cimg%20src%3dx%3e")
+}
+
+test "the page leaves out finished repos" {
+    let st = Style { color: false, now: 0, home: "/h" }
+    let html = page(st, [Repo { path: "/h/donezo", last_at: 1 }])
+    assert !html.contains("donezo") && html.contains("Nothing left unfinished")
+}

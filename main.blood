@@ -1,9 +1,11 @@
-/// `leftoff [--log | --junk] [--days N] [--notify] [FOLDER...]`
+/// `leftoff [--text | --log | --junk] [--days N] [--notify] [FOLDER...]`
 namespace leftoff
 
 /// See what you left unfinished across all your git repos. Never changes them.
 @derive(cli.Command)
 pub struct Args {
+    @cli.Command(short: "t", help: "List unfinished work here instead of opening the page")
+    text: bool,
     @cli.Command(short: "l", help: "Show your own recent commits, for standups")
     log: bool,
     @cli.Command(short: "j", help: "Show rebuildable folders (node_modules, target...) by size")
@@ -18,8 +20,6 @@ pub struct Args {
     color: str,
     @cli.Command(hidden: true, help: "Sound the alarm in this terminal (--scream uses this)")
     alarm: bool,
-    @cli.Command(hidden: true, help: "Stay in a shell after showing the results (the reminder window uses this)")
-    hold: bool,
     @cli.Command(positional: true, help: "Folders to scan (default: your home folder)")
     folders: Vec<str>,
 }
@@ -60,21 +60,20 @@ priv fn chime() -> bool needs { std.sys.Process } {
     attempt("canberra-gtk-play", ["-i", "complete"], TIMEOUT_NS) is .Some(_)
 }
 
-/// Opens a terminal with the full list. `systemd-run` gives the window its own unit, so leaving it
-/// open can't hold up tomorrow's reminder.
-priv fn open_terminal(what: str, color: str) -> bool needs { std.sys.Process } {
+/// Opens a full-screen terminal with the alarm. `systemd-run` gives the window its own unit, so
+/// leaving it open can't hold up tomorrow's reminder.
+priv fn open_alarm(color: str) -> bool needs { std.sys.Process } {
     let me = std.sys.Process.self_path() ?? "leftoff"
-    let small: Vec<str> = ["x-terminal-emulator -e", "gnome-terminal --", "ptyxis --", "konsole -e", "xfce4-terminal -x", "kitty --", "alacritty -e", "xterm -e"]
     let full: Vec<str> = [
         "gnome-terminal --full-screen --", "ptyxis --fullscreen --", "konsole --fullscreen -e",
         "xfce4-terminal --fullscreen -x", "kitty --start-as=fullscreen --",
         "alacritty -o window.startup_mode=\"Fullscreen\" -e", "xterm -fullscreen -e", "x-terminal-emulator -e",
     ]
-    for t in if what == "--alarm" { full } else { small } {
+    for t in full {
         let args: Vec<str> = ["--user", "--collect", "--quiet", "--"]
         for word in t.split(" ") { args.push(word.clone()) }
         args.push(me.clone())
-        args.push(what.clone())
+        args.push("--alarm")
         args.push("--color=$color")
         if attempt("systemd-run", args, TIMEOUT_NS) is .Some(_) { return true }
     }
@@ -82,15 +81,16 @@ priv fn open_terminal(what: str, color: str) -> bool needs { std.sys.Process } {
 }
 
 /// Opens the alarm window, or falls back to the pop-up if there's no terminal to open.
-priv fn scream(title: str, body: str, color: str) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } {
-    if !open_terminal("--alarm", color) { return notify(title, body) }
+priv fn scream(title: str, body: str, color: str) -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    if !open_alarm(color) { return notify(title, body)? }
     // A quiet pop-up too, in case the window opens behind others.
     let _ = attempt("notify-send", ["--app-name=leftoff", "--icon=dialog-warning", "--", title.clone(), "Press Enter in the alarm window to stop the alarm."], TIMEOUT_NS)
-    0
+    false
 }
 
-/// Shows the reminder and waits up to 12 hours for a click.
-priv fn notify(title: str, body: str) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+/// Shows the reminder and waits up to 12 hours. Answers whether it was clicked, or fails when it
+/// couldn't be shown.
+priv fn notify(title: str, body: str) -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     if !chime() { std.sys.Stdio.eprintln("leftoff: no sound player worked (tried paplay, pw-play and canberra-gtk-play)") }
     // Notification bodies read `<` and `&` as markup.
     let safe = body.replace("&", "&amp;").replace("<", "&lt;")
@@ -100,35 +100,33 @@ priv fn notify(title: str, body: str) -> u8 needs { std.sys.Process, std.sys.Std
     for a in ["--action=default=Open", "--action=open=Show the list", "--", title.clone(), safe.clone()] { args.push(a.clone()) }
     let began = std.sys.Clock.now()
     if attempt("notify-send", args, 43_200_000_000_000) is .Some(clicked) {
-        if clicked.trim().len() > 0 && !open_terminal("--hold", "purple") {
-            std.sys.Stdio.eprintln("leftoff: couldn't open a terminal window")
-            return 2
-        }
-        return 0
+        return clicked.trim().len() > 0
     }
     // Nobody clicked before the time ran out.
-    if std.sys.Clock.now() - began > TIMEOUT_NS { return 0 }
+    if std.sys.Clock.now() - began > TIMEOUT_NS { return false }
     // notify-send before 0.8 has no clickable actions.
     let simple = base.clone()
     for a in ["--", title.clone(), safe.clone()] { simple.push(a.clone()) }
-    if attempt("notify-send", simple, TIMEOUT_NS) is .Some(_) { return 0 }
-    std.sys.Stdio.eprintln("leftoff: notify-send couldn't show the notification")
-    2
+    if attempt("notify-send", simple, TIMEOUT_NS) is .Some(_) { return false }
+    fail std.sys.io(.NotFound, "couldn't show a notification with notify-send")
 }
 
-/// Hands the terminal to the user's shell.
-priv fn hold() needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
-    let shell = std.bytes.Bytes.new()
-    shell.push_str(std.sys.Env.var("SHELL") ?? "/bin/sh")
-    let options = std.sys.SpawnOptions {
-        stdin: .Inherit
-        stdout: .Inherit
-        stderr: .Inherit
-        own_group: false
-        reset_sigpipe: true
-    }
-    // The shell's exit status is only that of its last command, so it's ignored.
-    let _ = std.sys.run_raw_inherit(std.sys.RawCommand.new([shell]), options)?
+/// Checks every repo, the most recently committed first.
+priv fn survey(paths: Vec<str>) -> Vec<Repo> needs { std.sys.Process } fails { std.sys.IoError } {
+    let repos = inspect(paths)?
+    repos.sort_by { x, y => y.last_at.cmp(x.last_at) }
+    repos
+}
+
+/// Writes the page and opens it in the browser. Answers whether a browser was started.
+priv fn open_page(st: Style, repos: Vec<Repo>) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    // Browsers installed as snaps can't read hidden folders or /tmp, so the file sits in the open.
+    let file = std.path.join(st.home, "leftoff-report.html")
+    std.sys.Fs.write_atomic(file, page(st, repos))?
+    // Its own unit, so the browser outlives the reminder that opened it.
+    let own: Vec<str> = ["--user", "--collect", "--quiet", "--property=KillMode=process", "--", "xdg-open", file.clone()]
+    if attempt("systemd-run", own, TIMEOUT_NS) is .Some(_) { return true }
+    attempt("xdg-open", [file], TIMEOUT_NS) is .Some(_)
 }
 
 priv fn show_junk(st: Style, found: Found) -> str needs { std.sys.Process } fails { std.sys.IoError } {
@@ -165,18 +163,31 @@ priv fn run(a: Args, color: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
     if a.junk { std.sys.Stdio.write_out(show_junk(st, found)?)? }
     else if a.log { std.sys.Stdio.write_out(log(st, history(found.repos, a.days)?, a.days))? }
     else {
-        let repos = inspect(found.repos)?
-        repos.sort_by { x, y => y.last_at.cmp(x.last_at) }
+        let repos = survey(found.repos)?
+        let want_page = !a.text && std.sys.Stdio.is_tty(1)
         if a.scream || a.notify {
-            if reminder(repos) is .Some(r) { return if a.scream { scream(r.0, r.1, a.color) } else { notify(r.0, r.1) } }
+            let .Some(r) = reminder(repos) else { return 0 }
+            let clicked = if a.scream { scream(r.0, r.1, a.color)? } else { notify(r.0, r.1)? }
+            if !clicked { return 0 }
+            // The click may come hours later, so look again.
+            repos = survey(found.repos)?
+            st.now = std.sys.Clock.wall().ns / 1_000_000_000
+            want_page = true
+        } else if a.alarm && reminder(repos) is .Some(r) { alarm(r.0, r.1, st.home, tint)? }
+        if want_page && open_page(st, repos)? {
+            std.sys.Stdio.write_out("Opened ~/leftoff-report.html in your browser. For a list here: leftoff --text\n")?
         } else {
-            if a.alarm && reminder(repos) is .Some(r) { alarm(r.0, r.1, st.home, tint)? }
-            std.sys.Stdio.write_out(work(st, repos))? }
+            std.sys.Stdio.write_out(work(st, repos))?
+            if a.alarm {
+                std.sys.Stdio.write_out("Press Enter to close.\n")?
+                let typed = std.bytes.Bytes.new()
+                let _ = std.sys.Stdio.read_in(mut typed)?
+            }
+        }
     }
     if found.unreadable.len() > 0 {
         std.sys.Stdio.eprintln("leftoff: skipped ${count(found.unreadable.len(), "folder")} it couldn't open, such as ${short(st, found.unreadable[0])}")
     }
-    if a.hold || a.alarm { hold()? }
     0
 }
 
