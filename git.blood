@@ -9,6 +9,7 @@ const TIMEOUT_NS: u64 = 20_000_000_000
 const MAX_FILES: u64 = 30
 
 /// One file that isn't committed.
+@derive(std.Json)
 pub struct File {
     pub kind: str
     pub path: str

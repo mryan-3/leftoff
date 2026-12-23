@@ -21,6 +21,8 @@ leftoff ~/code          # scan one folder instead of your home folder
 
 The alarm fills the screen with a pulsing message and plays a 20-second siren until you press Enter, then opens the page. Colours: purple (default), blue, pink, green, orange, red. Run the install line again to change the time or colour. It stays silent when nothing is unfinished. The siren plays at your current volume, so turn it down first if you wear headphones. With `--gentle` you get a clickable pop-up and a chime instead (clicking needs libnotify 0.8+).
 
-The page is one file, `~/leftoff-report.html`, rewritten each time and never sent anywhere. Reloading it doesn't check again; run `leftoff` for that.
+The page is an airport split-flap board: each project is a flight, and clicking one shows its unfinished files. Turn the clatter on with the sound button. It is one file, `~/leftoff-report.html`, rewritten each time and never sent anywhere. Reloading it doesn't check again; run `leftoff` for that.
 
 It looks 6 folders deep, doesn't follow symlinks, and skips the inside of hidden folders. "Not pushed" goes by your last fetch. Git worktrees of one repo each list its shared stashes and unpushed commits.
+
+The page embeds [Barlow Condensed](https://github.com/jpt/barlow), under the SIL Open Font License (`FONT-LICENSE.txt`).

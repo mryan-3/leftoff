@@ -88,12 +88,12 @@ test "the page escapes names from repos" {
     let st = Style { color: false, now: 1000, home: "/h" }
     let bad = Repo { path: "/h/<img src=x>", changed: 1, last_at: 900, last_subject: "<script>alert(1)</script>", files: [File { kind: "changed", path: "\"><b>" }] }
     let html = page(st, [bad])
-    assert !html.contains("<img") && !html.contains("<script>alert") && !html.contains("\"><b>")
-    assert html.contains("&lt;script&gt;") && html.contains("vscode://file/h/%3cimg%20src%3dx%3e")
+    assert !html.contains("<img") && !html.contains("<script>alert")
+    assert html.contains("\\u003cscript>alert(1)\\u003c/script>") && html.contains("vscode://file/h/%3cimg%20src%3dx%3e")
 }
 
 test "the page leaves out finished repos" {
     let st = Style { color: false, now: 0, home: "/h" }
     let html = page(st, [Repo { path: "/h/donezo", last_at: 1 }])
-    assert !html.contains("donezo") && html.contains("Nothing left unfinished")
+    assert !html.contains("donezo") && html.contains("Everything has departed")
 }
