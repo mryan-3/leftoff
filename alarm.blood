@@ -1,13 +1,66 @@
-/// The full-screen alarm: a pulsing screen in giant letters, and a siren until Enter.
+/// The full-screen alarm: a pulsing screen in giant letters, with sound, until a key stops it.
 namespace leftoff
 
-/// Audio samples per second, and how many seconds the siren lasts.
+/// Audio samples per second, and how many seconds the siren and the meeting beeps last.
 const RATE: u64 = 22_050
 const SIREN_SECS: u64 = 20
+const BEEP_SECS: u64 = 60
 
 /// How long each shade shows. One full pulse a second stays well under the three flashes a second
 /// that can trigger seizures.
 const PULSE_NS: u64 = 500_000_000
+
+/// How long keys are ignored at first, so typing meant for another window can't stop the alarm.
+const DEAF_NS: i64 = 1_500_000_000
+
+/// What the alarm is about.
+pub enum Alert {
+    Code { title: str, body: str },
+    /// `here` is how many seconds the laptop is ahead of UTC.
+    Meetings { list: Vec<Meeting>, here: i64 },
+}
+
+/// How the user ended the alarm.
+@derive(Copy)
+pub enum Answer { Stop, Snooze, Join }
+
+/// What one frame says: giant words, lines under them, and which keys work.
+pub struct Scene {
+    pub words: Vec<str>
+    pub lines: Vec<str>
+    pub hint: str
+}
+
+/// The screen for `a` at `now`, in seconds since 1970.
+pub fn scene(a: Alert, now: i64) -> Scene {
+    match a {
+        .Code { title, body } => {
+            let lines: Vec<str> = [title.clone()]
+            for l in body.lines() { lines.push(l.clone()) }
+            Scene { words: ["HEY!", "PUSH", "YOUR CODE"], lines, hint: "Press Enter to stop" }
+        },
+        .Meetings { list, here } => {
+            let left: i64 = if list.len() > 0 { list[0].start - now } else { 0 }
+            let words: Vec<str> = ["MEETING", if left > 0 { "IN ${(left + 59) / 60} MIN" } else { "NOW!" }]
+            let lines: Vec<str> = []
+            let joinable = false
+            for m in list {
+                lines.push("${clock(m.start + here)}  ${m.title}")
+                if m.link.len() > 0 { joinable = true }
+            }
+            lines.push(if left > 0 { "Starts in ${left / 60}:${two(left % 60)}" }
+                else if left > -60 { "Starting now" }
+                else { "Started ${count((0 - left).to_u64() / 60, "minute")} ago" })
+            Scene { words, lines, hint: if joinable { "J to join     S to snooze 2 minutes     Enter to stop" } else { "S to snooze 2 minutes     Enter to stop" } }
+        },
+    }
+}
+
+/// `n` with two digits.
+pub fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// The clock reading of a local time in seconds, such as `14:05`.
+pub fn clock(wall: i64) -> str { "${two(wall % 86_400 / 3600)}:${two(wall % 3600 / 60)}" }
 
 /// The light and dark shade of each alarm colour, as terminal RGB.
 pub fn shades(color: str) -> Option<(str, str)> {
@@ -35,6 +88,22 @@ priv fn glyph(letter: str) -> [str; 5] {
         "S" => ["#####", "#    ", "#####", "    #", "#####"],
         "U" => ["#   #", "#   #", "#   #", "#   #", "#####"],
         "Y" => ["#   #", " # # ", "  #  ", "  #  ", "  #  "],
+        "G" => ["#####", "#    ", "#  ##", "#   #", "#####"],
+        "I" => ["#####", "  #  ", "  #  ", "  #  ", "#####"],
+        "M" => ["#   #", "## ##", "# # #", "#   #", "#   #"],
+        "N" => ["#   #", "##  #", "# # #", "#  ##", "#   #"],
+        "T" => ["#####", "  #  ", "  #  ", "  #  ", "  #  "],
+        "W" => ["#   #", "#   #", "# # #", "## ##", "#   #"],
+        "0" => ["#####", "#  ##", "# # #", "##  #", "#####"],
+        "1" => ["  #  ", " ##  ", "  #  ", "  #  ", "#####"],
+        "2" => ["#####", "    #", "#####", "#    ", "#####"],
+        "3" => ["#####", "    #", " ####", "    #", "#####"],
+        "4" => ["#   #", "#   #", "#####", "    #", "    #"],
+        "5" => ["#####", "#    ", "#####", "    #", "#####"],
+        "6" => ["#####", "#    ", "#####", "#   #", "#####"],
+        "7" => ["#####", "    #", "   # ", "  #  ", "  #  "],
+        "8" => ["#####", "#   #", "#####", "#   #", "#####"],
+        "9" => ["#####", "#   #", "#####", "    #", "#####"],
         "!" => ["  #  ", "  #  ", "  #  ", "     ", "  #  "],
         _ => ["     ", "     ", "     ", "     ", "     "],
     }
@@ -71,19 +140,21 @@ priv fn clip(text: str, cols: u64) -> str {
 }
 
 /// One frame that fills a `cols` by `rows` terminal with `shade` behind the words.
-pub fn frame(title: str, body: str, cols: u64, rows: u64, shade: str) -> str {
+pub fn frame(s: Scene, cols: u64, rows: u64, shade: str) -> str {
     let ground = "\x1b[48;2;${shade}m"
-    let text: Vec<str> = ["", title.clone()]
-    for l in body.lines() { text.push(l.clone()) }
+    let text: Vec<str> = [""]
+    for l in s.lines { text.push(l.clone()) }
     text.push("")
-    text.push("Press Enter to stop")
+    text.push(s.hint.clone())
+    let cells: u64 = 0
+    for w in s.words { if w.len() * 6 - 1 > cells { cells = w.len() * 6 - 1 } }
     // The largest letters that leave room for the text.
     let big: Vec<str> = []
     let tall: u64 = 4
     while tall > 0 && big.len() == 0 {
         for wide in [tall * 2, tall] {
-            if big.len() == 0 && 53 * wide <= cols && 15 * tall + 2 + text.len() <= rows {
-                for word in ["HEY!", "PUSH", "YOUR CODE"] {
+            if big.len() == 0 && cells * wide <= cols && s.words.len() * (5 * tall + 1) - 1 + text.len() <= rows {
+                for word in s.words {
                     if big.len() > 0 { big.push("") }
                     for l in banner(word, wide, tall) { big.push(l.clone()) }
                 }
@@ -119,8 +190,9 @@ pub fn frame(title: str, body: str, cols: u64, rows: u64, shade: str) -> str {
     out
 }
 
-/// A wailing siren as a mono 16-bit WAV file. It fades in, so it doesn't start at full volume.
-pub fn siren_wav(secs: u64) -> std.bytes.Bytes {
+/// `secs` of alarm as a mono 16-bit WAV file: a wailing siren, or three beeps a second for a
+/// `meeting`. It fades in, so it doesn't start at full volume.
+pub fn alarm_wav(secs: u64, meeting: bool) -> std.bytes.Bytes {
     let n = RATE * secs
     let b = std.bytes.Bytes.with_capacity(44 + n * 2)
     b.push_str("RIFF")
@@ -135,14 +207,17 @@ pub fn siren_wav(secs: u64) -> std.bytes.Bytes {
     b.push_u16_le(16)
     b.push_str("data")
     b.push_u32_le((n * 2).to_u32())
-    // Pitch slides from 600 to 1400 Hz and back, once a second.
+    // The siren slides from 600 to 1400 Hz and back, once a second.
     let half = RATE / 2
     let phase: u64 = 0
     for i in 0..n {
         let t = i % RATE
         let up = if t < half { t } else { RATE - t }
-        phase = (phase + (600 + 800 * up / half) * 65_536 / RATE) % 65_536
-        let loud = if i < RATE { 2000 + 24_000 * i / RATE } else { 26_000 }
+        let slot = t * 8 / RATE
+        let quiet = meeting && slot != 0 && slot != 2 && slot != 4
+        let pitch = if !meeting { 600 + 800 * up / half } else if slot == 4 { 1320 } else { 990 }
+        phase = (phase + pitch * 65_536 / RATE) % 65_536
+        let loud = if quiet { 0 } else if i < RATE { 2000 + 24_000 * i / RATE } else { 26_000 }
         // Half square, half sawtooth, centred on zero.
         let level = (if phase < 32_768 { 32_768 } else { 0 }) + phase / 2
         let sample = (level * loud / 32_768).to_i64() - loud.to_i64()
@@ -172,35 +247,64 @@ priv fn start_siren(path: str) -> Option<std.sys.IoChild> needs { std.sys.Proces
     .None
 }
 
-/// Pulses the screen until Enter.
-priv fn pulse(title: str, body: str, tint: (str, str)) needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll } fails { std.sys.IoError } {
+/// What a key press means here, if anything.
+pub fn read_key(a: Alert, key: u8) -> Option<Answer> {
+    // Enter, Ctrl+C and Escape.
+    if key == '\r' || key == '\n' || key == 3 || key == 27 { return .Some(.Stop) }
+    let .Meetings { list, .. } = a else { return .None }
+    if key == 's' || key == 'S' { return .Some(.Snooze) }
+    if key == 'j' || key == 'J' {
+        for m in list { if m.link.len() > 0 { return .Some(.Join) } }
+    }
+    .None
+}
+
+/// Pulses the screen until a key answers.
+priv fn pulse(a: Alert, tint: (str, str)) -> Answer needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
+    let answer = pulse_with(mut poller, a, tint)?
+    std.sys.Poll.close(mut poller)?
+    answer
+}
+
+priv fn pulse_with(mut poller: std.sys.Poller, a: Alert, tint: (str, str)) -> Answer needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
     let events: Vec<std.sys.PollEvent> = []
-    let bright = true
-    std.sys.Stdio.write_out("\x1b[?1049h\x1b[?25l")?
-    while events.len() == 0 {
+    let typed = std.bytes.Bytes.new()
+    let began = std.sys.Clock.wall().ns
+    loop {
+        let now = std.sys.Clock.wall().ns
         let stdin: std.os.Fd = std.os.from_raw(0)
         defer { let _ = std.os.into_raw(move stdin) }
         let size = std.sys.Tty.winsize(stdin)?
-        std.sys.Stdio.write_out(frame(title, body, size.cols.to_u64(), size.rows.to_u64(), if bright { tint.0 } else { tint.1 }))?
-        bright = !bright
+        let bright = (now - began) / PULSE_NS.to_i64() % 2 == 0
+        std.sys.Stdio.write_out(frame(scene(a, now / 1_000_000_000), size.cols.to_u64(), size.rows.to_u64(), if bright { tint.0 } else { tint.1 }))?
+        events.clear()
         let _ = std.sys.Poll.wait(mut poller, mut events, .Some(PULSE_NS))?
+        if events.len() == 0 { continue }
+        typed.clear()
+        // The window was closed.
+        if std.sys.Stdio.read_in(mut typed)? == 0 { return .Stop }
+        if std.sys.Clock.wall().ns - began < DEAF_NS { continue }
+        if read_key(a, typed.view_of()[0]) is .Some(answer) { return answer }
     }
-    std.sys.Poll.close(mut poller)?
-    let typed = std.bytes.Bytes.new()
-    let _ = std.sys.Stdio.read_in(mut typed)?
 }
 
-/// Sounds the alarm in this terminal and returns once it is stopped.
-pub fn alarm(title: str, body: str, home: str, tint: (str, str)) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Poll } fails { std.sys.IoError } {
+/// Sounds the alarm in this terminal and answers how it was stopped.
+pub fn alarm(a: Alert, home: str, tint: (str, str)) -> Answer needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let dir = std.path.join(home, ".cache/leftoff")
     std.sys.Fs.make_dir_all(dir)?
-    let wav = std.path.join(dir, "siren.wav")
-    std.sys.Fs.write_atomic(wav, siren_wav(SIREN_SECS))?
+    let meeting = a is .Meetings { .. }
+    let wav = std.path.join(dir, if meeting { "meeting.wav" } else { "siren.wav" })
+    std.sys.Fs.write_atomic(wav, if meeting { alarm_wav(BEEP_SECS, true) } else { alarm_wav(SIREN_SECS, false) })?
+    let stdin: std.os.Fd = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move stdin) }
+    let mode = std.sys.Tty.raw_mode(stdin)?
     let siren = start_siren(wav)
+    let answer: Answer = .Stop
     let failed: Option<std.sys.IoError> = try {
-        pulse(title, body, tint)?
+        std.sys.Stdio.write_out("\x1b[?1049h\x1b[?25l")?
+        answer = pulse(a, tint)?
         .None
     } catch {
         std.sys.IoError { kind, path } => .Some(std.sys.io(kind, path)),
@@ -210,7 +314,9 @@ pub fn alarm(title: str, body: str, home: str, tint: (str, str)) needs { std.sys
         .Some(child) => std.sys.IoChild.abort(move child),
         .None => {},
     }
+    std.sys.Tty.restore(stdin, mode)?
     std.sys.Stdio.write_out("\x1b[0m\x1b[?25h\x1b[?1049l")?
     if silent { std.sys.Stdio.eprintln("leftoff: no sound player worked (tried paplay, pw-play and aplay)") }
     if failed is .Some(e) { fail std.sys.io(e.kind, e.path) }
+    answer
 }

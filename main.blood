@@ -1,4 +1,4 @@
-/// `leftoff [--text | --log | --junk] [--days N] [--notify] [FOLDER...]`
+/// `leftoff [--text | --log | --junk | --meetings] [--days N] [--notify] [FOLDER...]`
 namespace leftoff
 
 /// See what you left unfinished across all your git repos. Never changes them.
@@ -18,6 +18,16 @@ pub struct Args {
     scream: bool,
     @cli.Command(short: "c", help: "Alarm colour: purple, blue, pink, green, orange or red", default: "purple")
     color: str,
+    @cli.Command(short: "m", help: "List your calendar's meetings for the next 7 days")
+    meetings: bool,
+    @cli.Command(help: "How many minutes before a meeting its alarm goes off", default: "5")
+    before: u64,
+    @cli.Command(help: "Try the meeting alarm now with a pretend meeting")
+    try_meeting: bool,
+    @cli.Command(hidden: true, help: "Sound the alarm for any meeting about to start (runs every minute)")
+    check_meetings: bool,
+    @cli.Command(hidden: true, help: "Sound the meeting alarm in this terminal (--check-meetings uses this)")
+    meeting_alarm: bool,
     @cli.Command(hidden: true, help: "Sound the alarm in this terminal (--scream uses this)")
     alarm: bool,
     @cli.Command(positional: true, help: "Folders to scan (default: your home folder)")
@@ -62,7 +72,7 @@ priv fn chime() -> bool needs { std.sys.Process } {
 
 /// Opens a full-screen terminal with the alarm. `systemd-run` gives the window its own unit, so
 /// leaving it open can't hold up tomorrow's reminder.
-priv fn open_alarm(color: str) -> bool needs { std.sys.Process } {
+priv fn open_alarm(what: str, color: str) -> bool needs { std.sys.Process } {
     let me = std.sys.Process.self_path() ?? "leftoff"
     let full: Vec<str> = [
         "gnome-terminal --full-screen --", "ptyxis --fullscreen --", "konsole --fullscreen -e",
@@ -73,7 +83,7 @@ priv fn open_alarm(color: str) -> bool needs { std.sys.Process } {
         let args: Vec<str> = ["--user", "--collect", "--quiet", "--"]
         for word in t.split(" ") { args.push(word.clone()) }
         args.push(me.clone())
-        args.push("--alarm")
+        args.push(what.clone())
         args.push("--color=$color")
         if attempt("systemd-run", args, TIMEOUT_NS) is .Some(_) { return true }
     }
@@ -82,7 +92,7 @@ priv fn open_alarm(color: str) -> bool needs { std.sys.Process } {
 
 /// Opens the alarm window, or falls back to the pop-up if there's no terminal to open.
 priv fn scream(title: str, body: str, color: str) -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
-    if !open_alarm(color) { return notify(title, body)? }
+    if !open_alarm("--alarm", color) { return notify(title, body)? }
     // A quiet pop-up too, in case the window opens behind others.
     let _ = attempt("notify-send", ["--app-name=leftoff", "--icon=dialog-warning", "--", title.clone(), "Press Enter in the alarm window to stop the alarm."], TIMEOUT_NS)
     false
@@ -146,6 +156,10 @@ priv fn run(a: Args, color: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
         std.sys.Stdio.eprintln("leftoff: no colour called ${plain(a.color)}: pick purple, blue, pink, green, orange or red")
         return 2
     }
+    if a.meetings { return list_meetings(home)? }
+    if a.check_meetings { return check_meetings(home, a.before.to_i64())? }
+    if a.meeting_alarm { return ring(home)? }
+    if a.try_meeting { return try_meeting(home, a.before.to_i64())? }
     let roots: Vec<str> = []
     for f in a.folders {
         let _ = std.sys.Fs.list(f)?
@@ -173,7 +187,7 @@ priv fn run(a: Args, color: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys
             repos = survey(found.repos)?
             st.now = std.sys.Clock.wall().ns / 1_000_000_000
             want_page = true
-        } else if a.alarm && reminder(repos) is .Some(r) { alarm(r.0, r.1, st.home, tint)? }
+        } else if a.alarm && reminder(repos) is .Some(r) { let _ = alarm(.Code { title: r.0, body: r.1 }, st.home, tint)? }
         if want_page && open_page(st, repos)? {
             std.sys.Stdio.write_out("Opened ~/leftoff-report.html in your browser. For a list here: leftoff --text\n")?
         } else {

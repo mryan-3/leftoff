@@ -1,0 +1,381 @@
+/// Reads an iCalendar feed, and works out which meetings happen when, repeats and time zones included.
+///
+/// A "wall" time below is a local clock reading, counted in seconds as if it were UTC.
+namespace leftoff
+
+const DAY: i64 = 86_400
+
+/// How an event repeats (RFC 5545's RRULE).
+pub struct Rule {
+    pub freq: str = ""
+    pub interval: i64 = 1
+    /// How many times it happens, or 0 for no limit.
+    pub count: i64 = 0
+    /// The last moment it may happen, or 0 for no limit. `until_wall` says it is a wall time.
+    pub until: i64 = 0
+    pub until_wall: bool = false
+    /// Weekdays (Monday is 0), each with its place in the month: 2 for second, -1 for last, 0 for every.
+    pub days: Vec<(i64, i64)> = []
+    pub month_days: Vec<i64> = []
+    pub months: Vec<i64> = []
+    pub positions: Vec<i64> = []
+    pub week_start: i64 = 0
+}
+
+/// A date and time as the feed writes it.
+pub struct When {
+    pub wall: i64 = 0
+    /// The zone's name, `UTC`, or empty for whatever zone the laptop is in.
+    pub zone: str = ""
+    pub all_day: bool = false
+}
+
+pub struct Event {
+    pub uid: str = ""
+    pub title: str = ""
+    pub start: When = When {}
+    pub rule: Option<Rule> = .None
+    pub skipped: Vec<When> = []
+    pub extra: Vec<When> = []
+    /// The one occurrence of a repeating event that this replaces.
+    pub replaces: Option<When> = .None
+    pub off: bool = false
+    pub link: str = ""
+}
+
+/// One part of the year in a zone, such as summer time.
+priv struct Season {
+    start: i64 = 0
+    offset: i64 = 0
+    rule: Option<Rule> = .None
+}
+
+priv struct Zone {
+    name: str = ""
+    seasons: Vec<Season> = []
+}
+
+pub struct Calendar {
+    pub events: Vec<Event> = []
+    zones: Vec<Zone> = []
+    /// Seconds the laptop is ahead of UTC, for times that name no zone.
+    here: i64 = 0
+}
+
+/// One meeting at one time, in seconds since 1970.
+@derive(std.Json)
+pub struct Meeting {
+    pub key: str
+    pub title: str
+    pub start: i64
+    pub link: str
+}
+
+priv fn rem(a: i64, b: i64) -> i64 { ((a % b) + b) % b }
+priv fn div(a: i64, b: i64) -> i64 { (a - rem(a, b)) / b }
+priv fn num(s: str) -> i64 { std.num.parse_i64(if s.starts_with("+") { s[1..] } else { s }) ?? 0 }
+
+/// The weekday of a day since 1970, with Monday as 0.
+priv fn weekday(day: i64) -> i64 { rem(day + 3, 7) }
+
+priv fn month_length(d: std.time.Date) -> i64 { std.time.days_in_month(d.year, d.month).to_i64() }
+
+/// Whether `day` fits the rule's weekday, date and month filters.
+priv fn fits(r: Rule, first: std.time.Date, start: i64, day: i64) -> bool {
+    let d = std.time.civil_from_days(day)
+    let month = d.month.to_i64()
+    let dom = d.day.to_i64()
+    if r.months.len() > 0 {
+        if !r.months.contains(month) { return false }
+    } else if r.freq == "YEARLY" && month != first.month.to_i64() { return false }
+    let length = month_length(d)
+    if r.month_days.len() > 0 && !(r.month_days.contains(dom) || r.month_days.contains(dom - length - 1)) { return false }
+    if r.days.len() > 0 {
+        let hit = false
+        for want in r.days {
+            if want.1 != weekday(day) { continue }
+            let nth = (dom - 1) / 7 + 1
+            let from_end = 0 - ((length - dom) / 7 + 1)
+            if want.0 == 0 || want.0 == nth || want.0 == from_end { hit = true }
+        }
+        return hit
+    }
+    if r.month_days.len() > 0 || r.freq == "DAILY" { return true }
+    if r.freq == "WEEKLY" { return weekday(day) == weekday(start) }
+    dom == first.day.to_i64()
+}
+
+/// Whether an event that starts on day `start` also falls on `day`, leaving `count` and `until` aside.
+pub fn repeats_on(r: Rule, start: i64, day: i64) -> bool {
+    if day < start { return false }
+    if day == start { return true }
+    let first = std.time.civil_from_days(start)
+    let d = std.time.civil_from_days(day)
+    let months = (d.year.to_i64() - first.year.to_i64()) * 12 + d.month.to_i64() - first.month.to_i64()
+    let step = if r.freq == "DAILY" { day - start }
+        else if r.freq == "WEEKLY" { div(day - r.week_start + 3, 7) - div(start - r.week_start + 3, 7) }
+        else if r.freq == "MONTHLY" { months }
+        else if r.freq == "YEARLY" { d.year.to_i64() - first.year.to_i64() }
+        else { return false }
+    if step % r.interval != 0 || !fits(r, first, start, day) { return false }
+    if r.positions.len() == 0 || r.freq == "WEEKLY" || r.freq == "DAILY" { return true }
+    // BYSETPOS picks from the days in the month that fit, such as the last weekday.
+    let before: i64 = 0
+    let after: i64 = 0
+    let month_start = day - d.day.to_i64() + 1
+    for other in month_start..month_start + month_length(d) {
+        if other != day && fits(r, first, start, other) {
+            if other < day { before += 1 } else { after += 1 }
+        }
+    }
+    r.positions.contains(before + 1) || r.positions.contains(0 - after - 1)
+}
+
+/// The latest time at or before `wall` that a season began, or `.None` if it hadn't yet.
+priv fn began(s: Season, wall: i64) -> Option<i64> {
+    if wall < s.start { return .None }
+    let .Some(r) = s.rule else { return .Some(s.start) }
+    let first = div(s.start, DAY)
+    let time = rem(s.start, DAY)
+    let day = div(wall, DAY)
+    for back in 0..800 {
+        let at = (day - back.to_i64()) * DAY + time
+        if at < s.start { return .Some(s.start) }
+        if at <= wall && (r.until == 0 || at - (if r.until_wall { 0 } else { s.offset }) <= r.until + DAY) && repeats_on(r, first, day - back.to_i64()) { return .Some(at) }
+    }
+    .None
+}
+
+/// `w` in seconds since 1970.
+pub fn Calendar.instant(c: Calendar, w: When) -> i64 {
+    if w.zone == "UTC" { return w.wall }
+    for z in c.zones {
+        if z.name != w.zone || z.seasons.len() == 0 { continue }
+        let offset = z.seasons[0].offset
+        let latest: Option<i64> = .None
+        for s in z.seasons {
+            if began(s, w.wall) is .Some(at) {
+                let newer = match latest { .Some(l) => at > l, .None => true }
+                if newer {
+                    latest = .Some(at)
+                    offset = s.offset
+                }
+            }
+        }
+        return w.wall - offset
+    }
+    w.wall - c.here
+}
+
+/// `20261223T090000Z`, `20261223T090000` or `20261223`, in seconds.
+pub fn stamp(s: str) -> Option<i64> {
+    if s.len() < 8 { return .None }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let digit = b >= '0' && b <= '9'
+        if !(digit || (i == 8 && b == 'T') || (i == 15 && b == 'Z')) { return .None }
+    }
+    let day = try { std.time.days_from_civil(std.time.parse_date("${s[0..4]}-${s[4..6]}-${s[6..8]}")?) } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if s.len() < 15 { return .Some(day * DAY) }
+    .Some(day * DAY + num(s[9..11]) * 3600 + num(s[11..13]) * 60 + num(s[13..15]))
+}
+
+priv fn read_when(params: Vec<str>, value: str) -> Option<When> {
+    let .Some(wall) = stamp(value) else { return .None }
+    let w = When { wall, all_day: value.len() < 15 }
+    for p in params {
+        if p.starts_with("TZID=") { w.zone = p[5..].clone().replace("\"", "") }
+    }
+    if value.ends_with("Z") { w.zone = "UTC" }
+    .Some(w)
+}
+
+/// Reads `FREQ=WEEKLY;BYDAY=MO,WE`.
+pub fn read_rule(text: str) -> Rule {
+    let names = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
+    let r = Rule {}
+    for part in text.split(";") {
+        let eq = part.find("=") ?? part.len()
+        if eq == part.len() { continue }
+        let key = part[..eq]
+        let value = part[eq + 1..].clone()
+        if key == "FREQ" { r.freq = value.clone() }
+        else if key == "INTERVAL" { r.interval = if num(value) > 0 { num(value) } else { 1 } }
+        else if key == "COUNT" { r.count = num(value) }
+        else if key == "UNTIL" {
+            r.until = stamp(value) ?? 0
+            r.until_wall = !value.ends_with("Z")
+            // A bare date includes that whole day.
+            if value.len() == 8 { r.until += DAY - 1 }
+        }
+        else if key == "WKST" { for i in 0..7 { if names[i] == value { r.week_start = i.to_i64() } } }
+        else {
+            for item in value.split(",") {
+                if key == "BYMONTHDAY" { r.month_days.push(num(item)) }
+                else if key == "BYMONTH" { r.months.push(num(item)) }
+                else if key == "BYSETPOS" { r.positions.push(num(item)) }
+                else if key == "BYDAY" && item.len() >= 2 {
+                    for i in 0..7 {
+                        if item.ends_with(names[i]) { r.days.push((num(item[..item.len() - 2]), i.to_i64())) }
+                    }
+                }
+            }
+        }
+    }
+    r
+}
+
+/// Undoes iCalendar's escaping, with line breaks as spaces.
+priv fn unescape(s: str) -> str {
+    s.replace("\\n", " ").replace("\\N", " ").replace("\\,", ",").replace("\\;", ";").replace("\\\\", "\\")
+}
+
+/// The first video-call link in `text`. Only known meeting sites count, since the alarm opens it.
+pub fn call_link(text: str) -> str {
+    let at: u64 = 0
+    while (try text.find_from("https://", at)).ok() is .Some(start) {
+        let end = start
+        while end < text.len() {
+            let b = text.byte(end)
+            let fine = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || "-._~:/?#@!$&+=%".contains(text[end..end + 1])
+            if !fine { break }
+            end += 1
+        }
+        let url = text[start..end]
+        let rest = url[8..]
+        let host = rest[..rest.find("/") ?? rest.len()]
+        if host == "meet.google.com" || host == "teams.microsoft.com" || host == "teams.live.com" || host == "zoom.us" || host.ends_with(".zoom.us") || host.ends_with(".webex.com") {
+            return url.clone()
+        }
+        at = end
+    }
+    ""
+}
+
+/// Splits `NAME;PARAM=x;PARAM="a:b":value`.
+priv fn split_line(line: str) -> (str, Vec<str>, str) {
+    let parts: Vec<str> = []
+    let from: u64 = 0
+    let quoted = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == '"' { quoted = !quoted }
+        if quoted || (b != ';' && b != ':') { continue }
+        parts.push(line[from..i].clone())
+        from = i + 1
+        if b == ':' {
+            let name = parts[0].clone()
+            return (name, parts, line[from..].clone())
+        }
+    }
+    (line.clone(), [], "")
+}
+
+/// Reads a feed. `me` is the calendar owner's address, to notice what they declined.
+pub fn read_calendar(text: str, me: str, here: i64) -> Calendar {
+    let c = Calendar { here }
+    // Long lines are folded: a continuation starts with a space or tab.
+    let lines: Vec<str> = []
+    for raw in text.lines() {
+        let line = if raw.ends_with("\r") { raw[..raw.len() - 1] } else { raw }
+        if (line.starts_with(" ") || line.starts_with("\t")) && lines.len() > 0 {
+            let last = lines.len() - 1
+            lines[last].push(line[1..])
+        } else { lines.push(line.clone()) }
+    }
+    let inside: Vec<str> = []
+    let event = Event {}
+    let zone = Zone {}
+    let season = Season {}
+    let mine = "mailto:${std.text.ascii_lower_str(me)}"
+    for line in lines {
+        let (name, params, value) = split_line(line)
+        if name == "BEGIN" {
+            inside.push(value.clone())
+            if value == "VEVENT" { event = Event {} }
+            else if value == "VTIMEZONE" { zone = Zone {} }
+            else if value == "STANDARD" || value == "DAYLIGHT" { season = Season {} }
+            continue
+        }
+        if name == "END" {
+            let _ = (try inside.pop()).ok()
+            if value == "VEVENT" { c.events.push(event.clone()) }
+            else if value == "VTIMEZONE" { c.zones.push(zone.clone()) }
+            else if value == "STANDARD" || value == "DAYLIGHT" { zone.seasons.push(season.clone()) }
+            continue
+        }
+        if inside.len() == 0 { continue }
+        let place = inside[inside.len() - 1].clone()
+        if place == "VTIMEZONE" {
+            if name == "TZID" { zone.name = value.clone() }
+        } else if place == "STANDARD" || place == "DAYLIGHT" {
+            if name == "DTSTART" { season.start = stamp(value) ?? 0 }
+            else if name == "RRULE" { season.rule = .Some(read_rule(value)) }
+            else if name == "TZOFFSETTO" && value.len() >= 5 {
+                let secs = num(value[1..3]) * 3600 + num(value[3..5]) * 60
+                season.offset = if value.starts_with("-") { 0 - secs } else { secs }
+            }
+        } else if place == "VEVENT" {
+            if name == "UID" { event.uid = value.clone() }
+            else if name == "SUMMARY" { event.title = plain(unescape(value)) }
+            else if name == "DTSTART" { event.start = read_when(params, value) ?? When { all_day: true } }
+            else if name == "RRULE" { event.rule = .Some(read_rule(value)) }
+            else if name == "RECURRENCE-ID" { event.replaces = read_when(params, value) }
+            else if name == "EXDATE" || name == "RDATE" {
+                for item in value.split(",") {
+                    if read_when(params, item) is .Some(w) {
+                        if name == "EXDATE" { event.skipped.push(w) } else { event.extra.push(w) }
+                    }
+                }
+            }
+            else if name == "STATUS" { if value == "CANCELLED" { event.off = true } }
+            else if name == "ATTENDEE" { if std.text.ascii_lower_str(value) == mine && params.contains("PARTSTAT=DECLINED") { event.off = true } }
+            else if name == "X-GOOGLE-CONFERENCE" { if call_link(value).len() > 0 { event.link = call_link(value) } }
+            else if name == "LOCATION" || name == "DESCRIPTION" { if event.link.len() == 0 { event.link = call_link(unescape(value)) } }
+        }
+    }
+    c
+}
+
+/// Every meeting that starts from `from` up to `to`, soonest first. Leaves out all-day events and
+/// anything cancelled or declined.
+pub fn Calendar.between(c: Calendar, from: i64, to: i64) -> Vec<Meeting> {
+    let out: Vec<Meeting> = []
+    let replaced: Vec<str> = []
+    for e in c.events {
+        if e.replaces is .Some(w) { replaced.push("${e.uid}@${c.instant(w)}") }
+    }
+    for e in c.events {
+        if e.off || e.start.all_day { continue }
+        let starts: Vec<i64> = [c.instant(e.start)]
+        for w in e.extra { starts.push(c.instant(w)) }
+        if e.rule is .Some(r) {
+            let first = div(e.start.wall, DAY)
+            let time = rem(e.start.wall, DAY)
+            for day in div(from, DAY) - 1..div(to, DAY) + 2 {
+                if day <= first || !repeats_on(r, first, day) { continue }
+                let wall = day * DAY + time
+                let at = c.instant(When { wall, zone: e.start.zone.clone() })
+                if r.until != 0 && (if r.until_wall { wall } else { at }) > r.until { continue }
+                if r.count > 0 {
+                    let n: i64 = 0
+                    for d in first..day + 1 { if repeats_on(r, first, d) { n += 1 } }
+                    if n > r.count { continue }
+                }
+                if !starts.contains(at) { starts.push(at) }
+            }
+        }
+        let skipped = [c.instant(w) for w in e.skipped]
+        for at in starts {
+            let key = "${e.uid}@$at"
+            if at < from || at >= to || skipped.contains(at) { continue }
+            if e.replaces is .None && replaced.contains(key) { continue }
+            let title = if e.title.trim().len() > 0 { e.title.clone() } else { "Untitled meeting" }
+            out.push(Meeting { key, title, start: at, link: e.link.clone() })
+        }
+    }
+    out.sort_by { a, b => a.start.cmp(b.start) }
+    out
+}

@@ -61,18 +61,19 @@ test "the reminder uses short names and caps the list" {
 }
 
 test "the siren is a well-formed WAV" {
-    let b = siren_wav(1)
+    let b = alarm_wav(1, false)
     assert b.len() == 44 + 44_100
 }
 
 test "the alarm fits any terminal" {
     let sizes: Vec<(u64, u64)> = [(200, 50), (80, 24), (20, 5), (1, 1)]
+    let s = scene(.Code { title: "1 project has unfinished work", body: "shop: 1 new file" }, 0)
     for size in sizes {
-        let f = frame("1 project has unfinished work", "shop: 1 new file", size.0, size.1, "1;2;3")
+        let f = frame(s, size.0, size.1, "1;2;3")
         assert f.split("\r\n").len() == size.1
     }
-    assert frame("t", "b", 200, 50, "1;2;3").contains("\x1b[107m")
-    assert frame("t", "b", 80, 24, "1;2;3").contains("Press Enter to stop")
+    assert frame(s, 200, 50, "1;2;3").contains("\x1b[107m")
+    assert frame(s, 80, 24, "1;2;3").contains("Press Enter to stop")
 }
 
 test "keeps the names of uncommitted files" {
@@ -96,4 +97,52 @@ test "the page leaves out finished repos" {
     let st = Style { color: false, now: 0, home: "/h" }
     let html = page(st, [Repo { path: "/h/donezo", last_at: 1 }])
     assert !html.contains("donezo") && html.contains("Everything has departed")
+}
+
+/// A feed as Google writes it: a weekly call in London time, plus things that must stay quiet.
+const FEED: str = "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:Europe/London\r\nBEGIN:DAYLIGHT\r\nTZOFFSETFROM:+0000\r\nTZOFFSETTO:+0100\r\nDTSTART:19700329T010000\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=-1SU\r\nEND:DAYLIGHT\r\nBEGIN:STANDARD\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0000\r\nDTSTART:19701025T020000\r\nRRULE:FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nDTSTART;TZID=Europe/London:20260928T090000\r\nRRULE:FREQ=WEEKLY;BYDAY=MO\r\nEXDATE;TZID=Europe/London:20261012T090000\r\nUID:sync\r\nSUMMARY:Weekly sync\\, all\r\n  teams\r\nDESCRIPTION:Join: <a href=\"https://us02web.zoom.us/j/123?pwd=a\">here</a>\\nbye\r\nBEGIN:VALARM\r\nDESCRIPTION:https://meet.google.com/not-this\r\nEND:VALARM\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nDTSTART;TZID=Europe/London:20261019T140000\r\nRECURRENCE-ID;TZID=Europe/London:20261019T090000\r\nUID:sync\r\nSUMMARY:Moved sync\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nDTSTART:20261005T100000Z\r\nUID:no\r\nSUMMARY:Declined\r\nATTENDEE;CN=\"Me: x\";PARTSTAT=DECLINED:mailto:Me@x.io\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20261005\r\nUID:day\r\nSUMMARY:Holiday\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nDTSTART:20261005T110000Z\r\nUID:gone\r\nSTATUS:CANCELLED\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+
+test "a repeating meeting follows clock changes, skips and moves" {
+    let c = read_calendar(FEED, "me@x.io", 10_800)
+    // From 1 October to 3 November 2026. London leaves summer time on 25 October.
+    let got = c.between(1_790_812_800, 1_793_664_000)
+    let starts = [m.start for m in got]
+    let want = [stamp("20261005T080000Z") ?? 0, stamp("20261019T130000Z") ?? 0, stamp("20261026T090000Z") ?? 0, stamp("20261102T090000Z") ?? 0]
+    assert starts == want
+    assert got[0].title == "Weekly sync, all teams" && got[1].title == "Moved sync"
+    assert got[0].link == "https://us02web.zoom.us/j/123?pwd=a"
+}
+
+test "only real meeting sites get a join link" {
+    assert call_link("see https://evil.example/zoom.us then https://meet.google.com/abc-defg-hij.") == "https://meet.google.com/abc-defg-hij."
+    assert call_link("https://zoom.us.evil.example/j/1 https://notzoom.us/j/1 http://zoom.us/j/1") == ""
+}
+
+test "an alarm rings once, and again after a snooze" {
+    let m = Meeting { key: "a@1000000", title: "Call", start: 1_000_000, link: "" }
+    let list: Vec<Meeting> = [m]
+    assert due(list, "", 999_699, 5).len() == 0
+    assert due(list, "", 999_700, 5).len() == 1
+    let seen = hush("old@5\t9\n", list, 999_800, 999_700)
+    assert seen == "a@1000000\t999800\n"
+    assert due(list, seen, 999_799, 5).len() == 0
+    assert due(list, seen, 999_800, 5).len() == 1
+    assert due(list, "", 1_000_599, 5).len() == 1
+    assert due(list, "", 1_000_600, 5).len() == 0
+}
+
+test "the meeting screen counts down and offers a join key only with a link" {
+    let m = Meeting { key: "a@1000000", title: "Call", start: 1_000_000, link: "" }
+    let plain_call = Alert.Meetings { list: [m.clone()], here: 0 }
+    let s = scene(plain_call, 999_739)
+    assert s.words == ["MEETING", "IN 5 MIN"] && s.lines[1] == "Starts in 4:21"
+    assert scene(plain_call, 1_000_130).lines[1] == "Started 2 minutes ago"
+    assert read_key(plain_call, 'j') is .None && read_key(plain_call, 's') is .Some(.Snooze)
+    m.link = "https://meet.google.com/x"
+    assert read_key(.Meetings { list: [m], here: 0 }, 'j') is .Some(.Join)
+    assert read_key(.Code { title: "", body: "" }, 's') is .None
+}
+
+test "finds the calendar owner in the link" {
+    assert owner("url = \"https://calendar.google.com/calendar/ical/me%40x.io/private-abc/basic.ics\"\n") == "me@x.io"
 }

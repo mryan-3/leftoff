@@ -1,0 +1,194 @@
+/// The meeting alarm: fetches the calendar, and decides what is about to start.
+namespace leftoff
+
+/// How old the saved calendar may get before it is fetched again.
+const FRESH_SECS: i64 = 240
+/// How long after a meeting starts its alarm may still go off, for a laptop that was asleep.
+const LATE_SECS: i64 = 600
+const SNOOZE_SECS: i64 = 120
+/// How many fetches in a row must fail before the user is told, and how often after that.
+const WARN_AFTER: u64 = 10
+const WARN_AGAIN: u64 = 500
+
+/// The meetings an alarm window should show.
+@derive(std.Json)
+struct Due { list: Vec<Meeting> }
+
+priv fn secret_file(home: str) -> str { std.path.join(home, ".config/leftoff/calendar") }
+priv fn cached(home: str, name: str) -> str { std.path.join(std.path.join(home, ".cache/leftoff"), name) }
+
+/// The text at `path`, or nothing if there is no such file.
+priv fn text_at(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return "" }
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.Malformed { .. } => fail std.sys.io(.Invalid, path),
+        _ => ?,
+    }
+}
+
+/// The address of the calendar's owner, which its secret link contains.
+pub fn owner(link: str) -> str {
+    let from = link.find("/ical/") ?? link.len()
+    if from == link.len() { return "" }
+    let rest = link[from + 6..]
+    rest[..rest.find("/") ?? rest.len()].clone().replace("%40", "@").replace("%23", "#").replace("%2B", "+")
+}
+
+/// Downloads the calendar. `.Some` says why it couldn't.
+priv fn fetch(home: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(cached(home, ""))?
+    let part = cached(home, "calendar.part")
+    let c = std.sys.command("curl")
+    // The link stays in a file, since other users can see a program's arguments.
+    c.args = ["--config", secret_file(home), "--silent", "--show-error", "--fail", "--location", "--proto", "=https", "--max-time", "20", "--output", part.clone()]
+    c.timeout_ns = TIMEOUT_NS * 2
+    let o = std.sys.Process.run_status(c)?
+    if !ok(o) {
+        let why = first_line(o.stderr)
+        return .Some(if why.contains("404") || why.contains("403") { "Google refused the link: it may have been reset or turned off" } else { why })
+    }
+    let real = try { text_at(part)?.contains("BEGIN:VCALENDAR") } catch { std.sys.IoError { .. } => false }
+    if !real { return .Some("the link didn't return a calendar") }
+    std.sys.Fs.rename(part, cached(home, "calendar.ics"))?
+    .None
+}
+
+priv fn load(home: str) -> Calendar needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let here = std.sys.Clock.zone_offset(std.sys.Clock.wall())?
+    read_calendar(text_at(cached(home, "calendar.ics"))?, owner(text_at(secret_file(home))?), here)
+}
+
+priv fn now_secs() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+/// `leftoff --meetings`.
+pub fn list_meetings(home: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    if text_at(secret_file(home))?.len() == 0 {
+        std.sys.Stdio.eprintln("leftoff: no calendar is connected yet: run ./install.sh --meetings")
+        return 2
+    }
+    if fetch(home)? is .Some(why) {
+        std.sys.Stdio.eprintln("leftoff: couldn't read your calendar: $why")
+        return 2
+    }
+    let now = now_secs()
+    let list = load(home)?.between(now, now + 7 * DAY)
+    let day = ""
+    for m in list {
+        let at = std.time.local(std.time.Timestamp { ns: m.start * 1_000_000_000 })?
+        let name = "${std.time.format_civil(at, "%A")} ${at.date.day.to_u64()} ${std.time.format_civil(at, "%B")}"
+        if name != day { std.sys.Stdio.write_out("$name\n")? }
+        day = name
+        std.sys.Stdio.write_out("  ${std.time.format_civil(at, "%H:%M")}  ${m.title}${if m.link.len() > 0 { "  (has a link to join)" } else { "" }}\n")?
+    }
+    std.sys.Stdio.write_out("${count(list.len(), "meeting")} in the next 7 days.\n")?
+    0
+}
+
+/// Which meetings need the alarm at `now`. `seen` has a line of `<key><tab><quiet until>` for each
+/// one already shown.
+pub fn due(list: Vec<Meeting>, seen: str, now: i64, before: i64) -> Vec<Meeting> {
+    let out: Vec<Meeting> = []
+    for m in list {
+        if now < m.start - before * 60 || now >= m.start + LATE_SECS { continue }
+        let quiet = false
+        for line in seen.lines() {
+            let tab = line.find("\t") ?? line.len()
+            if tab < line.len() && line[..tab] == m.key { quiet = now < (std.num.parse_i64(line[tab + 1..]) ?? 0) }
+        }
+        if !quiet { out.push(m.clone()) }
+    }
+    out
+}
+
+/// Keeps `list` quiet until `until`, and forgets meetings over a day old.
+pub fn hush(seen: str, list: Vec<Meeting>, until: i64, now: i64) -> str {
+    let out = ""
+    for line in seen.lines() {
+        let tab = line.find("\t") ?? 0
+        let at = line[..tab].rfind("@") ?? 0
+        let start = std.num.parse_i64(line[at + 1..if tab > at { tab } else { at + 1 }]) ?? 0
+        let again = false
+        for m in list { if m.key == line[..tab] { again = true } }
+        if start > now - DAY && !again { out.push("$line\n") }
+    }
+    for m in list { out.push("${m.key}\t$until\n") }
+    out
+}
+
+/// Tells the user, once it has gone on a while, that the calendar can't be read.
+priv fn warn(home: str, why: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let file = cached(home, "failures")
+    let n = (std.num.parse_u64(text_at(file)?.trim()) ?? 0) + 1
+    std.sys.Fs.write_atomic(file, "$n\n")?
+    if n % WARN_AGAIN == WARN_AFTER {
+        let _ = attempt("notify-send", ["--app-name=leftoff", "--icon=dialog-warning", "--urgency=critical", "--", "Meeting alarms may be missed", "leftoff can't read your calendar: $why"], TIMEOUT_NS)
+    }
+}
+
+/// `leftoff --check-meetings`, which a timer runs every minute.
+pub fn check_meetings(home: str, before: i64) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let now = now_secs()
+    let age = try { now - std.sys.Fs.stat(cached(home, "calendar.ics"))?.modified.ns / 1_000_000_000 } catch {
+        std.sys.IoError { .. } => FRESH_SECS,
+    }
+    if age >= FRESH_SECS || age < 0 {
+        // The saved calendar still works when the network doesn't.
+        if fetch(home)? is .Some(why) { warn(home, why)? } else { std.sys.Fs.write_atomic(cached(home, "failures"), "0\n")? }
+    }
+    let seen = text_at(cached(home, "seen"))?
+    let list = due(load(home)?.between(now - LATE_SECS, now + before * 60 + 1), seen, now, before)
+    if list.len() == 0 { return 0 }
+    std.sys.Fs.write_atomic(cached(home, "seen"), hush(seen, list, now + DAY, now))?
+    sound(home, list)?
+    0
+}
+
+/// Opens the alarm window for `list`, or a pop-up when there is no terminal to open.
+priv fn sound(home: str, list: Vec<Meeting>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(cached(home, ""))?
+    std.sys.Fs.write_atomic(cached(home, "due.json"), std.json.encode(Due { list: list.clone() }))?
+    let here = std.sys.Clock.zone_offset(std.sys.Clock.wall())?
+    let names = ["${clock(m.start + here)}  ${m.title}" for m in list]
+    let opened = open_alarm("--meeting-alarm", "blue")
+    if !opened { let _ = chime() }
+    // Shown as well as the window, in case that opens behind others.
+    let shown = attempt("notify-send", ["--app-name=leftoff", "--icon=x-office-calendar", if opened { "--urgency=normal" } else { "--urgency=critical" }, "--", "Meeting starting soon", std.text.join(names, "\n").replace("&", "&amp;").replace("<", "&lt;")], TIMEOUT_NS)
+    if !opened && shown is .None { fail std.sys.io(.NotFound, "couldn't open an alarm window or show a notification") }
+}
+
+/// `leftoff --meeting-alarm`, inside the window that [[sound]] opened.
+pub fn ring(home: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Tty, std.sys.Poll } fails { std.sys.IoError } {
+    let list = (std.json.decode<Due>(text_at(cached(home, "due.json"))?) ?? Due { list: [] }).list
+    if list.len() == 0 { return 0 }
+    let here = std.sys.Clock.zone_offset(std.sys.Clock.wall())?
+    let tint = shades("blue") ?? ("0;90;230", "0;30;100")
+    match alarm(.Meetings { list: list.clone(), here }, home, tint)? {
+        .Stop => {},
+        .Snooze => {
+            let now = now_secs()
+            let file = cached(home, "seen")
+            // The timer runs on the minute, so ask for a little less than the full snooze.
+            std.sys.Fs.write_atomic(file, hush(text_at(file)?, list, now + SNOOZE_SECS - 30, now))?
+        },
+        .Join => {
+            for m in list {
+                if m.link.len() == 0 { continue }
+                let own: Vec<str> = ["--user", "--collect", "--quiet", "--property=KillMode=process", "--", "xdg-open", m.link.clone()]
+                if attempt("systemd-run", own, TIMEOUT_NS) is .None && attempt("xdg-open", [m.link.clone()], TIMEOUT_NS) is .None {
+                    std.sys.Stdio.write_out("Couldn't open your browser. The link is:\n${m.link}\nPress Enter to close.\n")?
+                    let typed = std.bytes.Bytes.new()
+                    let _ = std.sys.Stdio.read_in(mut typed)?
+                }
+                break
+            }
+        },
+    }
+    0
+}
+
+/// `leftoff --try-meeting`.
+pub fn try_meeting(home: str, before: i64) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let start = now_secs() + before * 60
+    sound(home, [Meeting { key: "try@$start", title: "Pretend meeting", start, link: "https://meet.google.com/" }])?
+    0
+}

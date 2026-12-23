@@ -41,6 +41,8 @@ leftoff --log           # your commits from the last day, for standups
 leftoff --log --days 7  # the same for a week
 leftoff --junk          # node_modules, target, venvs... by size
 leftoff --scream        # try the alarm now (add --color pink, for example)
+leftoff --meetings      # your meetings for the next 7 days
+leftoff --try-meeting   # try the meeting alarm now
 leftoff ~/code          # scan one folder instead of your home folder
 ```
 
@@ -55,6 +57,25 @@ systemctl --user disable --now leftoff.timer   # turn it off
 ```
 
 The alarm fills the screen with a pulsing message and plays a 20-second siren until you press Enter, then opens the page. Colours: purple (default), blue, pink, green, orange, red. Run the install line again to change the time or colour. It stays silent when nothing is unfinished. The siren plays at your current volume, so turn it down first if you wear headphones. With `--gentle` you get a clickable pop-up and a chime instead (clicking needs libnotify 0.8+).
+
+## Meeting alarm
+
+A full-screen blue alarm with a countdown and beeps before every meeting in your Google Calendar. Press `J` to join the call, `S` to snooze for 2 minutes or Enter to stop.
+
+```sh
+./install.sh --meetings               # 5 minutes before each meeting
+./install.sh --meetings --before 10   # 10 minutes before
+
+systemctl --user disable --now leftoff-meetings.timer   # turn it off
+```
+
+The installer asks for your calendar's **Secret address in iCal format** (Google Calendar on a computer: Settings, your calendar, Integrate calendar). Anyone with that address can read your calendar. It is kept in `~/.config/leftoff/calendar`, readable only by you, and is only ever sent to Google. If it leaks, reset it on the same settings page and run the installer again.
+
+- It needs `curl`, and checks the calendar about every 5 minutes. Google can take longer than that to put a new or moved meeting in the feed, so a last-minute one may be missed.
+- It skips all-day events and anything cancelled or declined. Everything else with a time counts as a meeting.
+- It can't go off while the computer is asleep. If you wake it within 10 minutes of the start, it goes off then.
+- The join key works for Google Meet, Zoom, Teams and Webex links.
+- If the calendar can't be read for about 10 minutes, you get a pop-up saying so.
 
 ## Good to know
 
